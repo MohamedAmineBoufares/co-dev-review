@@ -1,7 +1,7 @@
 ---
 title: Triage and fix Sonar issues
 description: Read the Sonar quality gate and issues of an MR/PR, explain them, and fix them in the local checkout after agreement.
-arg target (required): MR/PR number, e.g. 306
+arg target (required): MR/PR number or URL, e.g. 306 (!306 GitLab, #306 GitHub)
 ---
 {{> _persona}}
 

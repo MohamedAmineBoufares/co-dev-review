@@ -1,7 +1,7 @@
 ---
 title: Turn review threads into a fix prompt
 description: Pull the open review threads of an MR/PR, check each one against the code, and write a ready-to-paste prompt for an agent to address them.
-arg target (required): MR/PR number, e.g. 306
+arg target (required): MR/PR number or URL, e.g. 306 (!306 GitLab, #306 GitHub)
 arg include: open (default) or all, to include resolved threads
 arg language: Language of the summary for me, fr or en
 ---

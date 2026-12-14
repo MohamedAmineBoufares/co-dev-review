@@ -10,7 +10,7 @@ A template is the first message of a session for one kind of task. It tells the 
 | Understand a ticket before touching it | [`explain-ticket`](#explain-ticket) |
 | Split a ticket into estimated tasks in the tracker | [`plan-ticket`](#plan-ticket) |
 | Implement a ticket, or get a prompt for an agent to implement it | [`work-ticket`](#work-ticket) |
-| Check my own branch before pushing | [`review-local`](#review-local) |
+| Check my own branch before pushing | [`co-dev`](#co-dev) with `local`: the assistant reads its own `git diff`, nothing goes through the server |
 | Test a ticket against its acceptance criteria on my machine | [`qa-ticket`](#qa-ticket) |
 | Review someone else's MR/PR and post comments | [`review-mr`](#review-mr) |
 | Handle the review comments I received on my MR | [`address-threads`](#address-threads) |
@@ -77,7 +77,7 @@ and follow the instructions it prints.
 ```
 
 ```
-Run co-dev-review template review-mr target=306 language=en depth=diff,
+Run co-dev-review template review-mr target=306 language=en,
 then do that review.
 ```
 
@@ -91,15 +91,31 @@ Without a sentence like this, the assistant has no reason to run anything.
 - **Terminal + paste**: the most reliable. Use `name=value` arguments in any order, and skip the optional ones. Prefer it when a slash command ignores your values.
 - **Plain text**: the fallback when you are in a chat that can run commands but cannot show prompts. It uses the same `name=value` form as the terminal.
 
-### Ticket and MR values
+### Which convention to use
 
-| You write | Means |
-| --- | --- |
-| `42` | Work item 42 in Azure DevOps (or in the tracker set by `TICKET_TRACKER`) |
-| `PROJ-123` | Jira issue PROJ-123 |
-| `owner/repo#45` | GitHub issue 45 of owner/repo |
-| `306` | MR/PR 306 of the default project (`GITLAB_PROJECT_ID` or `GITHUB_REPO`) |
-| `github owner/repo 12` | PR 12 of another GitHub repository |
+Use the form of the service you mean. Each form below always goes to the same place, so the assistant never has to guess.
+
+**Merge and pull requests** (`target`)
+
+| Host | Write | Example | Always means |
+| --- | --- | --- | --- |
+| GitLab | `!<number>` | `!306` | Merge request 306 of `GITLAB_PROJECT_ID` |
+| GitLab | `<group/project>!<number>` | `acme/shop!306` | Merge request 306 of acme/shop |
+| GitLab | the MR URL | `https://gitlab.example.com/acme/shop/-/merge_requests/306` | That merge request |
+| GitHub | `#<number>` | `#12` | Pull request 12 of `GITHUB_REPO` |
+| GitHub | `<owner/repo>#<number>` | `octo/app#12` | Pull request 12 of octo/app |
+| GitHub | the PR URL | `https://github.com/octo/app/pull/12` | That pull request |
+| Either | a bare number | `306` | The first configured host: GitLab when both are set up |
+
+**Tickets** (`ticket`)
+
+| Tracker | Write | Example | Always means |
+| --- | --- | --- | --- |
+| Jira | `<KEY>-<number>` | `PROJ-123` | Jira issue PROJ-123 |
+| Azure DevOps | `<number>` | `54639` | Work item 54639 (when Jira also uses bare numbers, set `TICKET_TRACKER=azure`) |
+| GitHub Issues | `<owner/repo>#<number>` | `octo/app#45` | Issue 45 of octo/app |
+
+`co-dev-review doctor` prints which of these your install uses, and every template repeats it in its first lines.
 
 ## The templates
 
@@ -118,9 +134,9 @@ One entry point. It sets the persona and rules for the whole conversation and ro
 
 | Request | What it does |
 | --- | --- |
-| `review <number or URL> [fr\|en] [diff\|worktree]` | Full review, as `review-mr` |
+| `review <number or URL> [fr\|en]` | Full review, as `review-mr` |
 | `again <number or URL>` | Re-review: what changed since your last draft, and whether each earlier comment was addressed |
-| `local [base]` | As `review-local` |
+| `local [base]` | Your unpushed branch, reviewed with the assistant's own git tools and the same rubrics; nothing is posted |
 | `threads <number or URL>` | As `address-threads`, then replies drafted for your approval |
 | `pipeline <number or URL>` | As `fix-pipeline` |
 | `sonar <number or URL>` | As `fix-sonar` |
@@ -225,28 +241,6 @@ Write a prompt for another agent, branching from `develop`:
 
 Writes a prompt for another agent, branching from `develop`.
 
-### review-local
-
-Reviews your own changes before you push, with the same rubrics as an MR review. Nothing is posted.
-
-| # | Argument | Required | What it does | If omitted |
-| --- | --- | --- | --- | --- |
-| 1 | `base` | no | Branch to compare your work with | `origin/develop` |
-| 2 | `ticket` | no | Ticket the change implements, to check its acceptance criteria | Found from the branch name |
-
-| Environment | Command |
-| --- | --- |
-| Claude Code | `/mcp__co-dev-review__review-local origin/release 56088` |
-| Claude Desktop | **+** → co-dev-review → `review-local`, then fill in the form |
-| GitHub Copilot (VS Code) | `/mcp.co-dev-review.review-local` |
-| GitHub Copilot (CLI / app) | `Run co-dev-review template review-local base=origin/release ticket=56088 and follow it` |
-| Zed | `/mcp:co-dev-review:review-local origin/release 56088` |
-| Codex | `Run co-dev-review template review-local base=origin/release ticket=56088 and follow it` |
-| Antigravity | `Run co-dev-review template review-local base=origin/release ticket=56088 and follow it` |
-| Terminal (any) | `co-dev-review template review-local base=origin/release ticket=56088` |
-
-Reviews everything since `origin/release` against ticket 56088.
-
 ### qa-ticket
 
 Builds a test plan from the ticket's acceptance criteria (happy path, edge cases, one regression check), then runs it against the app on your machine and reports pass/fail per criterion.
@@ -254,7 +248,7 @@ Builds a test plan from the ticket's acceptance criteria (happy path, edge cases
 | # | Argument | Required | What it does | If omitted |
 | --- | --- | --- | --- | --- |
 | 1 | `ticket` | yes | The ticket to test | — |
-| 2 | `target` | no | MR/PR that implements it; its branch is checked out for the test | Your current checkout |
+| 2 | `target` | no | MR/PR that implements it; you check out its branch yourself (the server never touches your disk) | Your current checkout |
 | 3 | `url` | no | URL of the app running locally | Asks how to start it |
 
 | Environment | Command |
@@ -272,27 +266,26 @@ Tests 54639 using MR 306, on the app at localhost:5173.
 
 ### review-mr
 
-Senior review of a GitLab MR or GitHub PR: pipeline status, every rubric, acceptance criteria vs. evidence. Comments are posted only after you approve them in the chat (`approve all except R2`).
+Senior review of a merge/pull request on your configured code host (GitLab, GitHub, or one you added), read entirely through its API: pipeline failures, every rubric, acceptance criteria vs. evidence. Comments are posted only after you approve them in the chat (`approve all except R2`).
 
 | # | Argument | Required | What it does | If omitted |
 | --- | --- | --- | --- | --- |
 | 1 | `target` | yes | The MR/PR to review | — |
 | 2 | `language` | no | Language of the posted comments: `fr` or `en` | French |
-| 3 | `ticket` | no | Work item(s) the MR implements; several with commas: `54639,54243` | Found from the branch name; asks if unsure |
-| 4 | `depth` | no | `diff` (API only, fast) or `worktree` (local checkout; runs compiler, linters, tests) | Asks you, and the package manager for a worktree |
+| 3 | `ticket` | no | Ticket(s) the MR implements, in your tracker's format (`PROJ-123`, `54639`); several with commas | Found from the branch name; asks if unsure |
 
 | Environment | Command |
 | --- | --- |
-| Claude Code | `/mcp__co-dev-review__review-mr 306 fr 54639 diff` |
+| Claude Code | `/mcp__co-dev-review__review-mr 306 fr 54639` |
 | Claude Desktop | **+** → co-dev-review → `review-mr`, then fill in the form |
 | GitHub Copilot (VS Code) | `/mcp.co-dev-review.review-mr` |
-| GitHub Copilot (CLI / app) | `Run co-dev-review template review-mr target=306 language=fr ticket=54639 depth=diff and follow it` |
-| Zed | `/mcp:co-dev-review:review-mr 306 fr 54639 diff` |
-| Codex | `Run co-dev-review template review-mr target=306 language=fr ticket=54639 depth=diff and follow it` |
-| Antigravity | `Run co-dev-review template review-mr target=306 language=fr ticket=54639 depth=diff and follow it` |
-| Terminal (any) | `co-dev-review template review-mr target=306 language=fr ticket=54639 depth=diff` |
+| GitHub Copilot (CLI / app) | `Run co-dev-review template review-mr target=306 language=fr ticket=54639 and follow it` |
+| Zed | `/mcp:co-dev-review:review-mr 306 fr 54639` |
+| Codex | `Run co-dev-review template review-mr target=306 language=fr ticket=54639 and follow it` |
+| Antigravity | `Run co-dev-review template review-mr target=306 language=fr ticket=54639 and follow it` |
+| Terminal (any) | `co-dev-review template review-mr target=306 language=fr ticket=54639` |
 
-Reviews MR 306 from the diff only, against ticket 54639, with comments in French.
+Reviews MR 306 against ticket 54639, with comments in French.
 
 ### address-threads
 

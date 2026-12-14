@@ -12,7 +12,6 @@ import { traceStats } from '../src/trace.js';
 import { renderPreview } from '../src/approval.js';
 import { Store } from '../src/store.js';
 import { Service } from '../src/service.js';
-import { Runs } from '../src/runs.js';
 import { Providers } from '../src/providers.js';
 import { reviewContext } from '../src/review-context.js';
 
@@ -66,11 +65,11 @@ test('stats turn the trace into failure rates', () => {
     { at: '2026-11-01T10:00:00Z', tool: 'review_work', step: 'read_file', target: 'gitlab #1' },
     { at: '2026-11-01T10:01:00Z', tool: 'review_work', step: 'read_file', target: 'gitlab #1', error: 'No file a/b.ts at 51f63c793b01' },
     { at: '2026-11-01T10:02:00Z', tool: 'review_work', step: 'prepare_comments', target: 'gitlab #1', error: 'No verdict for 3 of 9 hunks' },
-    { at: '2026-11-01T10:03:00Z', tool: 'review_work', step: 'prepare_comments', target: 'gitlab #1', deterministic: { checks: 'run', blastRadius: 'skipped' } },
-    { at: '2026-11-02T10:03:00Z', tool: 'review_work', step: 'prepare_comments', target: 'gitlab #2', deterministic: { checks: 'skipped' } },
+    { at: '2026-11-01T10:03:00Z', tool: 'review_work', step: 'prepare_comments', target: 'gitlab #1' },
+    { at: '2026-11-02T10:03:00Z', tool: 'review_work', step: 'prepare_comments', target: 'gitlab #2' },
   ]);
   assert.deepEqual(stats.steps[0], { step: 'prepare_comments', calls: 3, errors: 1, rate: '33%' });
-  assert.deepEqual(stats.reviews, { drafts: 2, firstTry: 1, withChecksRun: 1 });
+  assert.deepEqual(stats.reviews, { drafts: 2, firstTry: 1 });
   assert.equal(stats.topErrors[0].message, 'read_file: No file a/b.ts at #');
 });
 
@@ -97,7 +96,7 @@ async function fixture(t, { provider = 'gitlab' } = {}) {
   const config = { GITLAB_URL: 'https://gitlab.example.com', GITLAB_TOKEN: 't', GITLAB_PROJECT_ID: 'g/app', GITHUB_TOKEN: 't' };
   const providers = new Providers(config, fetchImpl);
   const store = new Store(path.join(root, 'drafts'));
-  const service = new Service(config, { providers, store, runs: new Runs(path.join(root, 'runs')), routeRubrics: () => [] });
+  const service = new Service(config, { providers, store, routeRubrics: () => [] });
   const target = provider === 'gitlab' ? { provider, number: 5 } : { provider, project: 'o/r', number: 5 };
   return { service, store, providers, calls, target };
 }
@@ -113,7 +112,7 @@ test('one failed draft names everything wrong with it', async t => {
   assert.match(error.message, /No verdict for 1 of 2 hunks: 1\.1/, 'the lockfile hunk needs no verdict');
 });
 
-test('suggestions, unchanged lines, near-duplicates and the evidence reach the approver', async t => {
+test('suggestions, unchanged lines, and near-duplicates reach the approver', async t => {
   const { service, store, target, calls } = await fixture(t);
   const draft = await service.reviewDraft({ target, language: 'en', coverage: [],
     items: [{ body: 'Name the unit.', severity: 'minor', confidence: 'confirmed', path: 'a.ts', lineText: 'const value = compute(input);', side: 'RIGHT', suggestion: 'const valueMs = compute(input);' },
@@ -124,7 +123,6 @@ test('suggestions, unchanged lines, near-duplicates and the evidence reach the a
   assert.deepEqual([draft.items[1].unchanged, draft.items[1].side, draft.items[1].line, draft.items[1].oldLine], [true, 'RIGHT', 3, 3]);
   assert.deepEqual(draft.coverage.summary, { finding: 1, 'not-applicable': 1 });
   const preview = renderPreview(draft);
-  assert.match(preview, /Evidence: checks not run \(step=checks was not run on this head\)/);
   assert.match(preview, /Near an open thread by lea/);
   assert.match(preview, /\(unchanged line\)/);
   await store.approve(draft.id, ['R2']);
@@ -154,18 +152,18 @@ test('replies to review threads go through the same approval', async t => {
 
 test('read numbers files, collapses the lockfile, says what to do next and remembers the last draft', async t => {
   const { service, store, providers, target } = await fixture(t);
-  const read = await reviewContext(providers, service.withProject(target), 1, undefined, { store });
+  const read = await reviewContext(providers, service.withProject(target), 1, { store });
   assert.deepEqual(read.changes.data.map(f => [f.n, f.hunks, Boolean(f.patch)]), [[1, 1, true], [2, 1, false]]);
   assert.equal(read.hunks, undefined, 'no separate ledger repeating every hunk header');
   assert.deepEqual(read.pipeline, { status: 'failed', matchesHead: true });
   assert.ok(read.next.some(x => /Pipeline is failed: step=pipeline/.test(x)));
-  await assert.rejects(reviewContext(providers, service.withProject(target), 1, undefined, { store, since: 'last' }), /No earlier draft/);
+  await assert.rejects(reviewContext(providers, service.withProject(target), 1, { store, since: 'last' }), /No earlier draft/);
   const draft = await service.reviewDraft({ target, language: 'en', coverage: [{ hunks: 'rest', verdict: 'reviewed-clean' }], items: [{ body: 'General remark.', severity: 'minor', confidence: 'likely' }] });
   assert.equal(draft.coverage.bulk, 1);
-  const again = await reviewContext(providers, service.withProject(target), 1, undefined, { store, since: 'abcdef1' });
+  const again = await reviewContext(providers, service.withProject(target), 1, { store, since: 'abcdef1' });
   assert.equal(again.changes[0].patch, '@@ -5 +5 @@\n-before\n+after');
   assert.equal(again.previous.items[0].said, 'General remark.');
-  const same = await reviewContext(providers, service.withProject(target), 1, undefined, { store, since: 'last' });
+  const same = await reviewContext(providers, service.withProject(target), 1, { store, since: 'last' });
   assert.equal(same.unchanged, true, 'nothing moved since the last draft');
 });
 

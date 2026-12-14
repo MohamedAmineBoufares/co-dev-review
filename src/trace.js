@@ -29,27 +29,14 @@ export function summarize(tool, args, result, error) {
         hunks: result?.hunkCount, since: result?.since?.slice(0, 12), page: result?.page, incomplete: result?.incomplete,
         rubricsOffered: result?.rubrics?.requiredSkills ?? [],
         repoSkillsOffered: result?.repoSkills?.skills?.map(s => s.name),
-        gate: result?.sonar?.gate?.data?.status ?? result?.sonar?.gate?.data?.projectStatus?.status,
-        checkout: result?.localCheckout ? (result.localCheckout.worktree?.matchesReview ? 'review worktree at head' : result.localCheckout.matchesReview ? 'matches review head' : `MISMATCH: local is on ${result.localCheckout.branch}`) : undefined };
-    case 'checkout':
-      return { ...entry, head: result?.head?.slice(0, 12), reused: result?.reused, install: result?.install?.status, manager: args?.request?.packageManager };
+        gate: result?.sonar?.gate?.data?.status ?? result?.sonar?.gate?.data?.projectStatus?.status };
     case 'rubric':
       return { ...entry, fetched: result?.rubrics?.map(r => `${r.source}:${r.name}`), missing: result?.missing };
-    case 'checks':
-      return { ...entry, run: result?.runId, worktree: Boolean(result?.worktree), scope: `${result?.mode} vs ${String(result?.base).slice(0, 12)}`, changedFiles: result?.changedFileCount, runners: Object.fromEntries(Object.entries(result?.runners ?? {}).map(([name, r]) => [name, r.status === 'ran' ? `${r.onChangedLines?.length ?? 0} on changed lines` : r.status])) };
-    case 'blast_radius':
-      return { ...entry, run: result?.runId, worktree: Boolean(result?.worktree), scope: `${result?.mode} vs ${String(result?.base).slice(0, 12)}`, symbols: result?.symbolsInspected, callers: result?.symbols?.reduce((n, s) => n + s.callerCount, 0) };
     case 'pipeline': {
       const p = result?.pipeline;
       const jobs = (p?.failedStages ?? []).flatMap(s => s.jobs);
       return { ...entry, status: p?.status, matchesHead: p?.matchesHead, failed: jobs.map(j => j.job), onChangedLines: jobs.reduce((n, j) => n + (j.locations ?? []).filter(l => l.onChangedLine).length, 0) };
     }
-    case 'verify':
-      // Statuses only: a checkout error can quote the remote URL, which may embed a credential.
-      return { ...entry, pipeline: result?.pipeline?.data?.pipeline?.status ?? (result?.pipeline?.error && 'error'), install: result?.checkout?.data?.install?.status ?? (result?.checkout?.error && 'error'),
-        runs: Object.fromEntries(Object.entries(result?.deterministic ?? {}).map(([pass, x]) => [pass, x.runId ? 'run' : 'skipped'])) };
-    case 'tests':
-      return { ...entry, run: result?.runId, worktree: Boolean(result?.worktree), scope: `${result?.mode} vs ${String(result?.base).slice(0, 12)}`, projects: Object.fromEntries((result?.projects ?? []).map(p => [p.project, p.total !== undefined ? `${p.passed}/${p.total} passed` : p.status])) };
     case 'read_file':
       return { ...entry, path: args.request.path ?? args.request.paths?.join(', ') ?? (args.request.hunks && `hunks ${args.request.hunks}`), lines: args.request.lines, resolved: [result, ...(result?.files ?? [])].filter(x => x?.resolvedFrom).length || undefined };
     case 'batch':
@@ -63,8 +50,7 @@ export function summarize(tool, args, result, error) {
         severities: Object.fromEntries(['blocker', 'major', 'minor', 'suggestion'].map(s => [s, result?.draft?.items?.filter(i => i.severity === s).length ?? 0]).filter(([, n]) => n)),
         coverage: result?.draft?.coverage ? `${result.draft.coverage.claimCount ?? result.draft.coverage.claims?.length} claim(s) over ${result.draft.coverage.hunkCount} hunks` : undefined,
         declared: result?.draft?.rubricsApplied,
-        approval: result?.approval ? `${result.approval.via} ${result.approval.status}` : undefined,
-        deterministic: result?.draft?.deterministic && Object.fromEntries(Object.entries(result.draft.deterministic).map(([pass, x]) => [pass, x.runId ? 'run' : 'skipped'])) };
+        approval: result?.approval ? `${result.approval.via} ${result.approval.status}` : undefined };
     case 'prepare':
       return { ...entry, draft: result?.draft?.id, tasks: result?.draft?.items?.length, totalHours: result?.totalEstimatedHours, approval: result?.approval ? `${result.approval.via} ${result.approval.status}` : undefined };
     case 'approve':
@@ -104,9 +90,9 @@ export function traceStats(events) {
       messages[message] = (messages[message] ?? 0) + 1;
     }
     if (e.step === 'prepare_comments') {
-      const review = reviews[`${e.target} ${e.at.slice(0, 10)}`] ??= { failed: 0, ran: false, saved: false };
+      const review = reviews[`${e.target} ${e.at.slice(0, 10)}`] ??= { failed: 0, saved: false };
       if (e.error) review.failed++;
-      else { review.saved = true; review.ran ||= Object.values(e.deterministic ?? {}).some(x => x === 'run'); }
+      else review.saved = true;
     }
   }
   const saved = Object.values(reviews).filter(r => r.saved);
@@ -114,7 +100,7 @@ export function traceStats(events) {
     calls: events.length, from: events[0]?.at?.slice(0, 10), to: events.at(-1)?.at?.slice(0, 10),
     steps: Object.entries(steps).sort((a, b) => b[1].calls - a[1].calls).map(([step, x]) => ({ step, ...x, rate: `${Math.round(100 * x.errors / x.calls)}%` })),
     topErrors: Object.entries(messages).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([message, count]) => ({ count, message })),
-    reviews: { drafts: saved.length, firstTry: saved.filter(r => !r.failed).length, withChecksRun: saved.filter(r => r.ran).length },
+    reviews: { drafts: saved.length, firstTry: saved.filter(r => !r.failed).length },
   };
 }
 

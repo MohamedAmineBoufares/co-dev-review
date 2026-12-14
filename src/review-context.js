@@ -1,8 +1,6 @@
 import { ledger, changedPaths, isGenerated } from './hunks.js';
 import { suggestRubrics } from './rubrics.js';
 import { repoSkills } from './repo-skills.js';
-import { localHead } from './local.js';
-import { detectPackageManager } from './worktree.js';
 import { compactFile, numberedFile, compactRubrics, compactDiscussions, compactTicket, compactComments, compactSonar, compactRule, findDesignLinks, withDesignLinks } from './compact.js';
 
 // Combine related reads without hiding partial failures or pagination.
@@ -16,27 +14,20 @@ export async function sections(tasks) {
 const shaped = (section, shape) => (section.data === undefined ? section : { data: shape(section.data) });
 
 // What the reviewer does after this call, in the order to do it: the workflow lives here rather than in a long prompt.
-function nextSteps({ nextPage, rubrics, checkoutPlan, pipeline, since }) {
+function nextSteps({ nextPage, rubrics, pipeline, since }) {
   if (nextPage) return [`step=read page=${nextPage}, until nextPage is null`];
   const next = [];
   if (rubrics?.requiredSkills?.length) next.push(`Load these skills before judging code (or step=rubric names=[...]): ${rubrics.requiredSkills.join(', ')}`);
   if (['failed', 'canceled'].includes(pipeline?.status)) next.push(`Pipeline is ${pipeline.status}: step=pipeline gives each failing stage with its cause and file:line`);
-  if (checkoutPlan) {
-    const ready = checkoutPlan.existingWorktree?.startsWith('at this head');
-    next.push(checkoutPlan.policy === 'never' ? 'Diff-only review: compiler, linters and tests are recorded as not run'
-      : checkoutPlan.policy === 'always' || ready ? `step=verify now${ready ? ' (the worktree is ready, seconds)' : ''}: compiler, linters, callers outside the diff and related tests, recorded for prepare_comments`
-        : `Ask the user in one question: diff only, or a worktree for compiler, linters and tests (step=verify, packageManager "link" or "${checkoutPlan.packageManager ?? 'auto'}")`);
-  }
   next.push('Need a caller or a path outside the diff: step=find, then step=read_file (hunks="3.2" reads around a hunk)');
   next.push(since ? 'Check each of previous.items against the new code, then step=prepare_comments' : 'Try to refute each finding, report to the user, then step=prepare_comments');
   return next;
 }
 
-export async function reviewContext(providers, target, page = 1, worktrees, { store, since } = {}) {
+export async function reviewContext(providers, target, page = 1, { store, since } = {}) {
   const review = await providers.review(target);
-  const { raw, ...metadata } = review;
-  // GitLab already says how the head pipeline went; no extra call.
-  const head = raw?.head_pipeline;
+  const { raw, pipeline: head, ...metadata } = review;
+  // Hosts that already say how the head pipeline went (GitLab) save a call.
   const pipeline = head ? { status: head.status, matchesHead: head.sha === review.head } : undefined;
   if (since) {
     const earlier = store ? (await store.reviewHistory(providers.destination(target), target.number))[0] : undefined;
@@ -66,27 +57,16 @@ export async function reviewContext(providers, target, page = 1, worktrees, { st
     nextPage: Object.values(result).some(x => x.data?.length === 100) ? page + 1 : null,
     incomplete: Object.values(result).some(x => x.error) || Boolean(files.some(x => x.too_large || x.collapsed || !(x.diff ?? x.patch))),
   };
-  // Rubrics, repository skills and the checkout state are the same for every page: send them once.
+  // Rubrics and repository skills are the same for every page: send them once.
   if (page > 1) return { ...context, next: nextSteps({ nextPage: context.nextPage }) };
-  // checks and blast_radius only mean something if the checkout is on this change.
-  const local = await localHead(providers.config);
-  const prepared = await worktrees?.status(target);
-  const reviewWorktree = prepared && { path: prepared.path, head: prepared.head, matchesReview: prepared.head === review.head };
-  const localCheckout = local && { ...local, matchesReview: local.head === review.head || Boolean(reviewWorktree?.matchesReview), worktree: reviewWorktree || undefined };
-  // What the assistant needs to ask the user before spending minutes on a checkout.
-  const checkoutPlan = providers.config?.REVIEW_REPO_ROOT ? {
-    policy: ['ask', 'always', 'never'].includes(providers.config.REVIEW_CHECKOUT) ? providers.config.REVIEW_CHECKOUT : 'ask',
-    packageManager: detectPackageManager(providers.config.REVIEW_REPO_ROOT),
-    existingWorktree: prepared ? (prepared.head === review.head ? 'at this head: checkout is instant' : 'from an older head: checkout updates it') : 'none',
-  } : { policy: 'never', reason: 'REVIEW_REPO_ROOT is not configured' };
   const rubrics = compactRubrics(suggestRubrics(changedPaths(files)));
   // Comments the approver dropped before, so the same kind is not raised again.
   let rejectedBefore;
   try { rejectedBefore = store ? await store.rejected(providers.destination(target)) : undefined; } catch { /* history is a hint, never a reason to fail a read */ }
-  return { ...context, pipeline, rubrics, checkoutPlan, localCheckout,
-    repoSkills: repoSkills(providers.config, { origin: 'REVIEW_REPO_ROOT, which is assumed to be a checkout of this same project — verify that before relying on it' }),
+  return { ...context, pipeline, rubrics,
+    repoSkills: await repoSkills(providers, target, review.head),
     rejectedBefore: rejectedBefore?.length ? { items: rejectedBefore, note: 'The approver left these out of earlier reviews of this project. Do not raise the same kind of point again unless this case is clearly different.' } : undefined,
-    next: nextSteps({ nextPage: context.nextPage, rubrics, checkoutPlan, pipeline }),
+    next: nextSteps({ nextPage: context.nextPage, rubrics, pipeline }),
     note: 'Each file has a number n; hunk n.k is its k-th @@. Errors and omitted patches mean incomplete evidence. prepare_comments needs a verdict for every hunk; repoSkills hold this project\'s own conventions.' };
 }
 

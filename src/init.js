@@ -30,7 +30,6 @@ const QUESTIONS = [
   ['GITHUB_TOKEN', 'GitHub token, optional'],
   ['GITHUB_REPO', 'Default GitHub repository for issues (owner/repo), optional'],
   ['TICKET_TRACKER', 'Tracker for bare ticket numbers: azure, jira or github, optional'],
-  ['REVIEW_REPO_ROOT', 'Absolute path of the local checkout to review'],
   ['EXTRA_CA_CERTS', 'Extra CA certificates .pem, only behind a TLS-intercepting proxy'],
 ];
 
@@ -73,7 +72,6 @@ async function askConfig(rl) {
     const answer = (await rl.question(`${label} [${shown(key, value)}]: `)).trim();
     next[key] = answer === '-' ? '' : answer || value;
   }
-  if (next.REVIEW_REPO_ROOT && !fs.existsSync(path.join(next.REVIEW_REPO_ROOT, '.git'))) console.log(style.yellow(`  ${next.REVIEW_REPO_ROOT} does not look like a git checkout.`));
   writeConfig(next);
   console.log(style.green(`Saved ${configFile}`) + style.dim(' (readable by your user only)\n'));
 }

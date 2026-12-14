@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { htmlToText, compactFile, compactDiscussions, compactTicket, compactComments, compactSonar, compactRule, draftSummary, sliceLines, findDesignLinks, withDesignLinks } from '../src/compact.js';
-import { summarizeTestReport } from '../src/tests.js';
 
 test('Figma links are found in raw HTML, text and nested payloads, deduplicated', () => {
   const href = '<a href="https://www.figma.com/design/AbC123/App?node-id=1-2&amp;t=x">design</a>';
@@ -90,16 +89,3 @@ test('source files can be read by line range, and long ones are cut with a hint'
   assert.throws(() => sliceLines(source, '50-10'), /Empty line range/);
 });
 
-test('a Jest/Vitest JSON report becomes counts and the first lines of each failure', () => {
-  const root = process.platform === 'win32' ? 'C:\\repo' : '/repo';
-  const file = process.platform === 'win32' ? 'C:\\repo\\src\\a.test.ts' : '/repo/src/a.test.ts';
-  const summary = summarizeTestReport({
-    numTotalTests: 3, numPassedTests: 2, numFailedTests: 1, numPendingTests: 0, numFailedTestSuites: 1,
-    testResults: [{ name: file, status: 'failed', assertionResults: [
-      { fullName: 'sum adds', status: 'passed' },
-      { fullName: 'sum handles empty', status: 'failed', failureMessages: ['\u001b[31mAssertionError: expected 0 to be NaN\u001b[39m\n    at a.test.ts:12:5\n    at x\n    at y\n    at z'] },
-    ] }],
-  }, root);
-  assert.equal(summary.failed, 1);
-  assert.deepEqual(summary.failures[0], { file: 'src/a.test.ts', test: 'sum handles empty', message: 'AssertionError: expected 0 to be NaN\n    at a.test.ts:12:5\n    at x\n    at y' });
-});

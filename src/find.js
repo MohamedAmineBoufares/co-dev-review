@@ -1,9 +1,3 @@
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-import { clip } from './compact.js';
-const run = promisify(execFile);
-const git = async (cwd, args) => (await run('git', ['--no-pager', ...args], { cwd, windowsHide: true, timeout: 20000, maxBuffer: 24_000_000 })).stdout;
-
 // Paths that read like the one asked for. Import aliases and wrong roots are the usual cause of a miss:
 // "@/utils/date" or "componentslibrary/src/utils/date.ts" for applications/componentsLibrary/src/utils/date.ts.
 export function matchPaths(paths, wanted) {
@@ -24,27 +18,27 @@ export function matchPaths(paths, wanted) {
   return [];
 }
 
-// Finds files and text at the review head: in the review worktree or the user's checkout when there is one,
-// otherwise through the provider's API.
+// Finds files and text at the review head through the host's API.
 export class Finder {
-  constructor(config, providers, worktrees) { this.config = config; this.providers = providers; this.worktrees = worktrees; this.cache = new Map(); }
+  constructor(providers) { this.providers = providers; this.cache = new Map(); }
   async paths(target, ref) {
     const key = `${target.provider}:${target.project ?? ''}:${ref}`;
     if (this.cache.has(key)) return this.cache.get(key);
-    let paths = null;
-    const worktree = await this.worktrees.status(target);
-    const local = worktree?.head === ref ? worktree.path : this.config.REVIEW_REPO_ROOT;
-    // shortcut: the configured checkout is assumed to be this project, and a wrong guess only costs one more 404; verify the remote if that assumption stops holding.
-    if (local) {
-      try { paths = (await git(local, ['ls-tree', '-r', '--name-only', ref])).split('\n').filter(Boolean); }
-      catch { try { paths = (await git(local, ['ls-files'])).split('\n').filter(Boolean); } catch { /* fall through to the API */ } }
-    }
-    paths ??= await this.providers.tree(target, ref);
+    const paths = await this.providers.tree(target, ref);
     if (this.cache.size > 20) this.cache.clear();
     this.cache.set(key, paths);
     return paths;
   }
-  async resolve(target, ref, wanted) { return matchPaths(await this.paths(target, ref), wanted); }
+  async resolve(target, ref, wanted) {
+    const hits = matchPaths(await this.paths(target, ref), wanted);
+    if (hits.length) return hits;
+    // A large repository's tree is cut (GitLab stops at 3000 entries), so ask the host's search for the file name.
+    // shortcut: an extensionless alias ("@/utils/date") only matches where the host's filename: search does prefixes; list paths with step=find if that bites.
+    const name = String(wanted).replaceAll('\\', '/').split('/').pop();
+    if (!name) return [];
+    const found = await this.providers.search(target, `filename:${name}`, ref).catch(() => []);
+    return matchPaths([...new Set(found.map(x => x.path))], wanted);
+  }
   async find(target, review, { query, path }) {
     const result = { head: review.head };
     if (path) {
@@ -53,19 +47,8 @@ export class Finder {
       if (all.length > 40) result.morePaths = all.length - 40;
     }
     if (query) {
-      const worktree = await this.worktrees.status(target);
-      if (worktree?.head === review.head) {
-        let out = '';
-        // git grep exits 1 when nothing matches.
-        try { out = await git(worktree.path, ['grep', '-n', '-I', '-F', '-e', query, '--', '.']); } catch (error) { if (error.code !== 1) throw new Error('git grep failed in the review worktree'); }
-        const lines = out.split('\n').filter(Boolean);
-        result.matches = lines.slice(0, 60).map(line => { const [, file, n, text] = /^(.+?):(\d+):(.*)$/.exec(line) ?? []; return { path: file, line: Number(n), text: clip(text?.trim(), 200) }; });
-        result.source = 'worktree';
-        if (lines.length > 60) result.moreMatches = lines.length - 60;
-      } else {
-        result.matches = await this.providers.search(target, query, review.sourceBranch);
-        result.source = target.provider === 'github' ? 'GitHub code search: default branch only, so code added by this PR is not indexed' : `GitLab search on ${review.sourceBranch}`;
-      }
+      result.matches = await this.providers.search(target, query, review.sourceBranch);
+      result.source = this.providers.host(target).searchScope(review.sourceBranch);
     }
     return result;
   }

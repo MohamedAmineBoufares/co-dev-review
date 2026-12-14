@@ -39,7 +39,7 @@ If the guarantee still holds, it should be visible elsewhere in the new code. If
 
 ## 4. Invariants and contracts across the boundary
 
-- Use step `blast_radius`: for every changed exported symbol, open at least the callers whose usage differs from the others. Does each caller still get what it expects (return shape, nullability, units, ordering, sync vs async, thrown vs returned errors)?
+- For every changed exported symbol, find its callers with step `find` `query: "<name>"` and open at least the ones whose usage differs from the others. Does each caller still get what it expects (return shape, nullability, units, ordering, sync vs async, thrown vs returned errors)?
 - A function that used to return `T` and now returns `T | undefined`, or a promise, or a sorted copy instead of the same array: every caller is in scope.
 - Units and scales: hours vs days, unit price vs total, unit-level vs aggregated value, percentage `0.2` vs `20`. A value of the right type and the wrong scale passes every compiler.
 - Ordering assumptions: does anything rely on the order of `Object.keys`, a `Set`, a server response, or `Promise.all` completion?

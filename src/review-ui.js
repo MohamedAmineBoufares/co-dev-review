@@ -66,18 +66,11 @@ export function renderHeader(draft) {
   const applied = draft.kind === 'review' && Array.isArray(draft.rubricsApplied)
     ? (draft.rubricsApplied.length ? style.grey(`  rubrics applied: ${draft.rubricsApplied.map(safe).join(', ')}`) : style.yellow('  rubrics applied: none declared'))
     : '';
-  // Verified by the server against the review head, unlike rubricsApplied; a skip carries the assistant's reason.
-  const passes = draft.kind === 'review' && draft.deterministic
-    ? Object.entries(draft.deterministic).map(([pass, x]) => x.runId
-      ? style.grey(`  ${pass}: ran on this head${x.summary ? ` (${safe(Object.entries(x.summary).map(([k, v]) => `${k} ${v}`).join(', '))})` : ''}`)
-      : style.yellow(`  ${pass}: SKIPPED: ${safe(x.skipped)}`)).join('\n')
-    : '';
   return [
     `${style.bold(draft.kind === 'review' ? 'Review comments' : 'Tasks')} ${style.dim(draft.id.slice(0, 8))}  ${safe(where)}`,
     title ? style.dim(`  ${safe(title)}`) : '',
     style.grey(`  ${facts.join(' · ')}`),
     applied,
-    passes,
     draft.snapshot?.url ? style.grey(`  ${safe(draft.snapshot.url)}`) : '',
   ].filter(Boolean).join('\n');
 }

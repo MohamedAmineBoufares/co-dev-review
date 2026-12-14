@@ -17,7 +17,7 @@ test('schema errors tell the agent how to fix the call', { timeout: 20000 }, asy
     catch (error) { return error.message; }
   };
   assert.match(await call('review_work', {}), /step must be one of read, read_file, find, .*\. Start with step=read/);
-  assert.match(await call('review_work', { request: { step: 'diff' } }), /step must be one of read, read_file, .*verify.*\. Start with step=read/);
+  assert.match(await call('review_work', { request: { step: 'diff' } }), /step must be one of read, read_file, .*publish\. Start with step=read/);
   const approve = await call('review_work', { request: { step: 'approve', draftId: '1a2b3c4d', selectedIds: ['all'], userWords: 'approve all' } });
   assert.match(await call('review_work', { step: 'view_draft', draftId: 'xyz' }), /first 8 characters are enough/);
   assert.match(approve, /"all" is not an id/);
@@ -36,7 +36,7 @@ test('schema errors tell the agent how to fix the call', { timeout: 20000 }, asy
   const { tools } = await client.listTools();
   const steps = tools.find(x => x.name === 'review_work').inputSchema.properties.step.enum;
   assert.equal(JSON.stringify(tools).includes('anyOf'), false, 'no unions in the published schema: Gemini-based clients reject them');
-  assert.ok(steps.includes('verify'), 'verify is published as a step');
+  assert.ok(!['checkout', 'checks', 'tests', 'verify'].some(step => steps.includes(step)), 'review_work is remote-only: no step checks out, installs or runs code');
 });
 
 test('read offers the flat skill list prepare_comments wants back', () => {

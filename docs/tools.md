@@ -1,6 +1,6 @@
 # Tool reference
 
-The server exposes three MCP tools. The two workflow tools take flat arguments, `{ "step": "...", ...fields }`, where `step` selects a stage of the workflow, so the tool list stays small and stable. The server's MCP `instructions`, and each tool description, name the version and every step, so a client holding an older schema is easy to spot.
+The server exposes three MCP tools. The two workflow tools take flat arguments, `{ "step": "...", ...fields }`, where `step` selects a stage of the workflow, so the tool list stays small and stable. The server's MCP `instructions`, and each tool description, name the version and every step, so a client holding an older schema is easy to spot. The instructions also carry one line, built from the configuration, naming the code host and tracker of this install (`This install: Code host: GitLab; a bare number is a GitLab merge request of group/app. Tickets: Jira (issue keys such as PROJ-123). Never ask which host or tracker.`), and the tool descriptions name only those.
 
 ## Calls are forgiving
 
@@ -9,7 +9,9 @@ Models don't all call tools the same way, and a rejected call costs a round trip
 | The model sends | The server reads it as |
 | --- | --- |
 | `target: "https://gitlab.example.com/group/app/-/merge_requests/12"` | `{ provider: "gitlab", project: "group/app", number: 12 }` |
-| `target: 12`, `"12"`, `"!12"` or `"owner/repo#12"` | That MR/PR, in the configured project when none is named |
+| `target: 12` or `"12"` | That MR/PR on the configured host (the first one configured when there are several), in its configured project |
+| `"!12"` / `"#12"` | A GitLab merge request / a GitHub pull request, when that host is configured |
+| `"group/app!12"`, `"owner/repo#12"` | That MR/PR in that project |
 | `{ "request": { "step": "read", … } }` (the 1.4 shape) or the arguments as a JSON string | The same call, unwrapped |
 | `null` for a field it doesn't want | The field left out |
 | `draftId: "5215051e"` | The draft whose id starts that way |
@@ -23,24 +25,19 @@ Every result of a review step carries **`next`**: what to do after it, in order.
 
 ## `review_work`
 
-Reviews local changes before pushing, or a remote GitLab MR or GitHub PR, and publishes only approved comments.
+Reviews a merge/pull request on any registered code host (GitLab and GitHub today; see [Adding a provider](adding-a-provider.md)) through the host's API, and publishes only approved comments. Nothing is checked out, installed or run on your machine. To check unpushed local changes, the assistant uses its own git tools and the same rubrics.
 
 | Step | Parameters | Returns |
 | --- | --- | --- |
-| `read` | `target?`, `page`, `mode` (`working`/`staged`/`branch`), `base`, `since?` | The diff page: each file with its number `n`, path, status, patch and hunk count; existing discussions without system notes; `designLinks`; `hunkCount`; `nextPage`. Page 1 adds `rubrics` (`requiredSkills`, the list to copy into `rubricsApplied`), repository skills, `pipeline` (GitLab: status of the head pipeline), worktree status, `checkoutPlan`, and `rejectedBefore`: comments the approver left out of earlier reviews of this project. Without a `target`, it reads the local checkout, paged by 100 files or about 200 KB |
+| `read` | `target`, `page`, `since?` | The diff page: each file with its number `n`, path, status, patch and hunk count; existing discussions without system notes; `designLinks`; `hunkCount`; `nextPage`. Page 1 adds `rubrics` (`requiredSkills`, the list to copy into `rubricsApplied`), `repoSkills` (the repository's own `.claude/skills` at the review head, read with `read_file`), `pipeline` (when the host reports it with the MR, as GitLab does), and `rejectedBefore`: comments the approver left out of earlier reviews of this project |
 | `read` with `since` | `target`, `since: "last"` or a commit sha | A re-review: only what changed since the head of your previous draft of this MR/PR (or since that commit), plus `previous`, that draft's comments and whether each was posted |
-| `read_file` | `target`, `path`, `paths` (≤ 20) or `hunks`, `lines?`, `context?`, `ref?` | A file at the review head, or `files` for several (one failing path is reported in its own entry). `hunks: "3.2"` reads each hunk with `context` lines around it (default 30). A path that doesn't exist is looked up by name: a unique match is returned with `resolvedFrom`, several are listed. `lines` (`"120-220"`, `"120-"`, `"-80"`) returns a range; without it, files over 1,500 lines are cut with a continuation hint |
-| `find` | `target`, `path?`, `query?` | `path`: the paths at the review head that match a file name or partial path. `query`: where an exact text appears, from the review worktree when there is one, otherwise from the provider's search (GitHub searches the default branch only) |
+| `read_file` | `target`, `path`, `paths` (≤ 20) or `hunks`, `lines?`, `context?`, `ref?` | A file at the review head, or `files` for several (one failing path is reported in its own entry). `hunks: "3.2"` reads each hunk with `context` lines around it (default 30). A path that doesn't exist is looked up by name in the file list at the head, then, when that list was cut (GitLab lists 3,000 entries), with the host's `filename:` search: a unique match is returned with `resolvedFrom`, several are listed. `lines` (`"120-220"`, `"120-"`, `"-80"`) returns a range; without it, files over 1,500 lines are cut with a continuation hint |
+| `find` | `target`, `path?`, `query?` | `path`: the paths at the review head that match a file name or partial path. `query`: where an exact text appears, from the host's code search (GitHub searches the default branch only); use it to find callers outside the diff |
 | `pipeline` | `target` | The MR/PR's latest pipeline (GitLab, including child pipelines) or check runs (GitHub): status, whether it ran on the review head, and for each failing required job its stage, cause (the meaningful log lines) and `file:line` locations, marked `inDiff` / `onChangedLine` |
-| `rubric` | `names` (≤ 8) | Full text of packaged or repository skills, for clients that cannot load skill files |
-| `checkout` | `target`, `packageManager` (`auto`/`link`/`pnpm`/`npm`/`yarn`/`none`), `install` | Prepares the review worktree at the head; dependencies are linked from your checkout when the change touches no lockfile or `package.json`, otherwise installed |
-| `checks` | `target?` or `mode`/`base`, `only?`, `detail?` | Compiler and linter findings on changed lines, pre-existing ones counted by rule (`detail: "full"` lists them) |
-| `blast_radius` | `target?` or `mode`/`base`, `detail?`, `symbols?` | Changed exported symbols with their caller count and one caller per file; `symbols: [name]` or `detail: "full"` lists up to 50 callers each |
-| `tests` | `target?` or `mode`/`base` | Runs only the unit tests related to the changed files (Vitest `related`, Jest `--findRelatedTests`), per project; returns counts and the first lines of each failure |
-| `verify` | `target`, `packageManager`, `install`, `tests` | `pipeline` and `checkout` run together, then `checks`, `blastRadius` and `tests` in the worktree, each as `{ data }` or `{ error }`. The runs are recorded; `prepare_comments` finds them |
+| `rubric` | `names` (≤ 8) | Full text of packaged skills, for clients that cannot load skill files |
 | `batch` | `targets?` (≤ 20) | Sizes several MRs/PRs for a bulk review; without `targets`, the open ones of the configured project. Each item has its files and changed lines (generated files excluded), risk flags, pipeline status, whether you already reviewed it at this head, an `effort` (`low`/`medium`/`high`), the model tier that fits, and the `read` arguments to start with. One `brief` for the subagents comes with the list. An item that can't be read is reported in its own entry |
-| `prepare_comments` | `target`, `language` (`fr`/`en`), `items`, `coverage`, `rubricsApplied`, `rubricsSkipped?`, `deterministic?`, `approval?` | The saved draft and the approval outcome |
-| `prepare_replies` | `target`, `language`, `replies` (`threadId`, `body`, `resolve?`), `approval?` | A draft of replies to existing threads, approved and published like comments. `resolve` also resolves the thread (GitLab only) |
+| `prepare_comments` | `target`, `language` (`fr`/`en`), `items`, `coverage`, `rubricsApplied`, `rubricsSkipped?`, `approval?` | The saved draft and the approval outcome |
+| `prepare_replies` | `target`, `language`, `replies` (`threadId`, `body`, `resolve?`), `approval?` | A draft of replies to existing threads, approved and published like comments. `resolve` also resolves the thread, on hosts that allow it (GitLab) |
 | `request_approval` | `draftId`, `approval?` | Asks for approval of an existing draft again (in conversation mode, returns the preview to show) |
 | `approve` | `draftId`, `selectedIds`, `userWords`, `publish` (default `true`) | Records the approval the user typed in the conversation and publishes it. Only for a draft whose preview was shown and is unchanged; disabled unless `REVIEW_APPROVAL` is `conversation` |
 | `revise` | `draftId`, `itemId`, `text` | Rewords one item at the user's request; returns its new preview, and voids any earlier approval |
@@ -68,7 +65,6 @@ Lockfiles, snapshots, source maps, minified files and generated C# (`*.Designer.
   - a hunk that carries a comment is a finding without being claimed, and generated files need no claim
   - the preview tells the approver how many hunks were claimed in bulk with `rest`
 - **`rubricsApplied`** and **`rubricsSkipped`**: every rubric skill routed by `read` must be in one of them; a skip needs a reason (15+ characters). Both are shown to the approver.
-- **`deterministic`**: leave it out. The server looks up the `checks`, `blast_radius` and `tests` runs it recorded for this review head and base. A pass that didn't run is saved as not run, and the preview says so. Pass `{ checks: { skipped: "<reason, 20+ characters>" } }` only to explain why a pass could not run; a `runId` is still accepted.
 - **`approval`**: `default` (the `REVIEW_APPROVAL` setting, `conversation` unless changed), `conversation`, `in-chat`, `browser`, `terminal` or `auto`.
 
 A draft with several problems is refused once, with all of them numbered, so one retry fixes it.
@@ -112,11 +108,11 @@ The tool only reads. Fixes are made with the assistant's own editing tools, and 
 
 ## Output size
 
-Every response is compact JSON, and each tool returns what a reviewer or planner uses rather than the providers' raw payloads: no avatars, links, hashes or styling markup. Repeated context (rubrics, repository skills, checkout state) comes once, on page 1, and rubrics are named rather than described: the skills hold the detail. The server instructions are under 3,000 characters, short enough that no client cuts them, with the approval rules first. Where more detail can matter, an explicit option returns it: `detail: "full"`, `symbols`, `lines`, `full: true` and `view_draft`.
+Every response is compact JSON, and each tool returns what a reviewer or planner uses rather than the providers' raw payloads: no avatars, links, hashes or styling markup. Repeated context (rubrics, repository skills) comes once, on page 1, and rubrics are named rather than described: the skills hold the detail. The server instructions are under 3,000 characters, short enough that no client cuts them, with the approval rules first. Where more detail can matter, an explicit option returns it: `lines`, `full: true` and `view_draft`.
 
 ## Prompt
 
-`review_workflow` (argument: `language`) returns the full workflow as a prompt. Every template in `templates/` is also a prompt (`co-dev`, `review-mr`, `address-threads`, `review-local`, `plan-ticket`, `explain-ticket`, `qa-ticket`, `fix-sonar`, `fix-pipeline`, `work-ticket`, and your own); see [Templates](templates.md).
+`review_workflow` (argument: `language`) returns the full workflow as a prompt. Every template in `templates/` is also a prompt (`co-dev`, `review-mr`, `address-threads`, `plan-ticket`, `explain-ticket`, `qa-ticket`, `fix-sonar`, `fix-pipeline`, `work-ticket`, and your own); see [Templates](templates.md).
 
 ## Pagination and partial data
 

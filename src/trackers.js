@@ -10,7 +10,14 @@ import { clip } from './compact.js';
 //   createTask(parent, task)          -> { id, web_url }
 //   destination(parent), format, estimateLine(language, hours)
 
-export const trackerNames = ['azure', 'jira', 'github'];
+// What the assistant is told about each tracker, and when it counts as configured. A new tracker adds a row here,
+// a function below and an entry in makeTrackers (docs/adding-a-provider.md). Order decides the default for bare ids.
+export const trackerInfo = {
+  azure: { label: 'Azure DevOps', ids: 'work item ids such as 42', configured: config => Boolean(config.AZURE_DEVOPS_TOKEN) },
+  jira: { label: 'Jira', ids: 'issue keys such as PROJ-123', configured: config => Boolean(config.JIRA_TOKEN) },
+  github: { label: 'GitHub Issues', ids: 'owner/repo#45, or #45 in GITHUB_REPO', configured: config => Boolean(config.GITHUB_TOKEN && config.GITHUB_REPO) },
+};
+export const trackerNames = Object.keys(trackerInfo);
 const JIRA_KEY = /^[A-Za-z][A-Za-z0-9_]+-\d+$/;
 const GITHUB_REF = /^(?:([\w.-]+\/[\w.-]+))?#(\d+)$/;
 const compact = object => Object.fromEntries(Object.entries(object).filter(([, v]) => v !== undefined && v !== null && v !== '' && !(Array.isArray(v) && !v.length)));
@@ -18,10 +25,7 @@ const hoursLabel = (language, hours) => `${language === 'fr' ? 'Charge estimée'
 
 export function defaultTracker(config) {
   if (trackerNames.includes(config.TICKET_TRACKER)) return config.TICKET_TRACKER;
-  if (config.AZURE_DEVOPS_TOKEN) return 'azure';
-  if (config.JIRA_TOKEN) return 'jira';
-  if (config.GITHUB_TOKEN && config.GITHUB_REPO) return 'github';
-  return 'azure';
+  return trackerNames.find(name => trackerInfo[name].configured(config)) ?? 'azure';
 }
 
 // "PROJ-123" is Jira, "owner/repo#45" or "#45" is GitHub, a bare number goes to the default tracker.
