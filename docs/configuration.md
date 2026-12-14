@@ -30,13 +30,15 @@ Restart or reload each assistant afterwards.
 
 ## Settings
 
+Configure one code host or more (GitLab, GitHub) and the tracker you use (Azure DevOps, Jira or GitHub Issues). The server reads everything through their APIs; there is no local repository path to set, so one installation reviews any project your tokens can reach, from any folder. `co-dev-review doctor` prints what the assistant is told about your setup, for example `Code host: GitLab; a bare number is a GitLab merge request of group/app. Tickets: Jira (issue keys such as PROJ-123).` With several code hosts, a bare MR/PR number goes to the first one configured (GitLab, then GitHub); `!12` is always GitLab and `#12` GitHub, and a URL or `owner/repo#12` names the host too.
+
 | Setting | Required for | Notes |
 | --- | --- | --- |
 | `GITLAB_URL` | GitLab | Default `https://gitlab.com` |
 | `GITLAB_TOKEN` | GitLab | Personal access token with `api` scope |
-| `GITLAB_PROJECT_ID` | GitLab | Default project (id or `group/repo`); a target can name another one |
+| `GITLAB_PROJECT_ID` | optional | Default project (id or `group/repo`) for bare MR numbers; a URL can name any other one |
 | `GITHUB_API_URL` | GitHub | Default `https://api.github.com` |
-| `GITHUB_TOKEN` | GitHub | Pull request read and comment |
+| `GITHUB_TOKEN` | GitHub | Pull request read and comment; contents read for files, code search and checks |
 | `AZURE_DEVOPS_ORG_URL` | Azure DevOps | `https://dev.azure.com/<organization>` |
 | `AZURE_DEVOPS_PROJECT` | Azure DevOps | One project per installation |
 | `AZURE_DEVOPS_TOKEN` | Azure DevOps | PAT with Work Items read & write |
@@ -44,25 +46,24 @@ Restart or reload each assistant afterwards.
 | `JIRA_EMAIL` | Jira Cloud | With an API token (Basic auth); leave empty on Server/Data Center (PAT, Bearer) |
 | `JIRA_TOKEN` | Jira | API token or personal access token |
 | `JIRA_ASSIGNEE` / `JIRA_SUBTASK_TYPE` / `JIRA_ACCEPTANCE_FIELD` | optional | Default assignee (Cloud accountId), sub-task type name (default `Sub-task`), custom field holding acceptance criteria |
-| `GITHUB_REPO` / `GITHUB_ASSIGNEE` | GitHub Issues | Default `owner/repo` for issue ids and searches; default assignee login |
+| `GITHUB_REPO` / `GITHUB_ASSIGNEE` | GitHub Issues, optional for pull requests | Default `owner/repo` for bare PR numbers, issue ids and searches; default assignee login |
 | `TICKET_TRACKER` | optional | Tracker for bare numeric ids: `azure`, `jira` or `github` |
 | `AZURE_DEVOPS_ASSIGNEE` | optional | Email or unique name that created tasks are assigned to; a task can name its own |
 | `SONAR_URL` | Sonar | Default `https://sonarcloud.io` |
 | `SONAR_TOKEN` | Sonar | |
 | `SONAR_PROJECT_KEY` | Sonar | |
-| `REVIEW_REPO_ROOT` | checkout, checks, blast radius, local reviews | Absolute path of a clone of the reviewed repository |
-| `REVIEW_REMOTE` | optional | Remote MR/PR heads are fetched from; default `origin` |
-| `REVIEW_WORKTREE_DIR` | optional | Where review worktrees go; default beside `REVIEW_REPO_ROOT` |
-| `REVIEW_DOTNET_PROJECT` | optional | `.sln`/`.csproj` for `checks` when auto-detection picks the wrong one |
 | `REVIEW_APPROVAL` | optional | `conversation` (default: approve by replying in the chat), `in-chat` (MCP form), `browser`, `terminal` or `auto` (form, then browser, then terminal). Anything but `conversation` disables approval by chat reply |
-| `REVIEW_CHECKOUT` | optional | `ask` (default: ask diff-only or worktree, and which package manager), `always` or `never` |
 | `EXTRA_CA_CERTS` | optional | `.pem` of a corporate proxy's CA; see below |
 
 In JSON, write Windows paths with forward slashes, or escape the backslashes.
 
+Upgrading from 1.5: `REVIEW_REPO_ROOT`, `REVIEW_REMOTE`, `REVIEW_WORKTREE_DIR`, `REVIEW_DOTNET_PROJECT` and `REVIEW_CHECKOUT` are no longer read; you can delete them. Worktrees an earlier version created stay on disk until you remove them with `git worktree remove <path>` in your clone.
+
+Another code host or tracker: see [Adding a provider](adding-a-provider.md).
+
 ## Where configuration and state live
 
-The configuration, drafts, approvals, deterministic runs, worktree registry and trace all live in one folder per user:
+The configuration, drafts, approvals and trace all live in one folder per user:
 
 1. `CO_DEV_HOME`, when set;
 2. otherwise `.local/` in the installation folder, if it already exists (older installs);
@@ -78,7 +79,7 @@ The folder holds your tokens: keep it private. `.local/` is git-ignored.
 | --- | --- | --- |
 | Claude Code | `claude mcp add --scope user` | Needs the `claude` command on `PATH` |
 | Claude Desktop | `claude_desktop_config.json` in the app's config folder | |
-| Codex | `~/.codex/config.toml` (or `$CODEX_HOME`) | Sets `tool_timeout_sec = 900`; the 60 s default is shorter than a dependency install |
+| Codex | `~/.codex/config.toml` (or `$CODEX_HOME`) | Sets `tool_timeout_sec = 900`; the 60 s default can be shorter than a large pipeline report |
 | VS Code + Copilot | user `mcp.json` (`servers` key) | |
 | Copilot CLI | `~/.copilot/mcp-config.json` | |
 | Cursor | `~/.cursor/mcp.json` | |

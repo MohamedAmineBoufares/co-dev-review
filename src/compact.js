@@ -181,7 +181,7 @@ export function draftSummary(draft) {
     head: draft.snapshot?.head, parent: draft.parent?.id,
     items: draft.items.map(item => compactObject({ id: item.id, severity: item.severity, confidence: item.confidence, path: item.path, line: item.line, lineCorrectedFrom: item.lineCorrectedFrom, unchangedLine: item.unchanged, nearExisting: item.nearExisting, replyTo: item.replyTo, resolve: item.resolve, title: item.title, estimatedHours: item.estimatedHours })),
     coverage: draft.coverage && compactObject({ hunkCount: draft.coverage.hunkCount, claimCount: draft.coverage.claims?.length, ...draft.coverage.summary, claimedInBulk: draft.coverage.bulk || undefined }),
-    rubricsApplied: draft.rubricsApplied, rubricsSkipped: draft.rubricsSkipped, deterministic: draft.deterministic,
+    rubricsApplied: draft.rubricsApplied, rubricsSkipped: draft.rubricsSkipped,
   });
 }
 

@@ -2,9 +2,9 @@ import { Store, digest } from './store.js';
 import { Providers } from './providers.js';
 import { ledger, resolveCoverage, anchorContext, changedPaths, findChangedLine, hunkAt } from './hunks.js';
 import { suggestRubrics } from './rubrics.js';
-import { Runs, verifyDeterministic } from './runs.js';
 import { makeTrackers, resolveTicket, snapshotChanged } from './trackers.js';
 import { compactDiscussions } from './compact.js';
+import { hostOf } from './hosts/index.js';
 
 // Lines a comment can land on: added (RIGHT) and deleted (LEFT) ones, plus the unchanged lines shown in a hunk
 // (CONTEXT, new line number to old), which providers accept as long as they are inside the diff.
@@ -22,7 +22,7 @@ export function anchors(patch = '') {
   }
   return { LEFT: left, RIGHT: right, CONTEXT: context };
 }
-const pathOf = file => file.new_path || file.filename;
+const pathOf = file => file.new_path || file.filename || file.path;
 const isOpen = review => ['opened', 'open'].includes(review.state);
 // One error naming everything wrong: a draft that fails three checks should cost one retry, not three.
 function failWith(problems) {
@@ -31,11 +31,11 @@ function failWith(problems) {
 }
 
 export class Service {
-  constructor(config, { providers = new Providers(config), store = new Store(), runs = new Runs(), trackers = makeTrackers(providers), routeRubrics = paths => suggestRubrics(paths).rubrics } = {}) { this.providers = providers; this.store = store; this.runs = runs; this.trackers = trackers; this.routeRubrics = routeRubrics; }
+  constructor(config, { providers = new Providers(config), store = new Store(), trackers = makeTrackers(providers), routeRubrics = paths => suggestRubrics(paths).rubrics } = {}) { this.providers = providers; this.store = store; this.trackers = trackers; this.routeRubrics = routeRubrics; }
   // Tasks belong to whichever tracker holds the parent ticket; drafts saved before trackers existed are Azure.
   tracker(draft) { return this.trackers[draft.tracker ?? 'azure']; }
   destinationOf(draft) { return draft.kind === 'review' ? this.providers.destination(draft.target) : this.tracker(draft).destination(draft.parent); }
-  withProject(target) { return { ...target, project: target.project || this.providers.config.GITLAB_PROJECT_ID }; }
+  withProject(target) { return { ...target, project: target.project || hostOf(target).defaultProject(this.providers.config ?? {}) }; }
   async allDiffs(target) {
     const files = [];
     for (let page = 1; page <= 30; page++) {
@@ -51,12 +51,10 @@ export class Service {
     if (!snapshot.head) throw new Error('Review has no head commit');
     return snapshot;
   }
-  async reviewDraft({ target, language, items, coverage = [], rubricsApplied = [], rubricsSkipped = [], deterministic }) {
+  async reviewDraft({ target, language, items, coverage = [], rubricsApplied = [], rubricsSkipped = [] }) {
     target = this.withProject(target);
     const snapshot = await this.openReview(target);
     const problems = [];
-    let evidence;
-    try { evidence = await verifyDeterministic(this.runs, deterministic, snapshot, target); } catch (error) { problems.push(error.message); }
     const files = await this.allDiffs(target);
     const entries = ledger(files);
     // The skill says to load every routed rubric; a declared list that leaves some out is how a review
@@ -65,8 +63,8 @@ export class Service {
     const accounted = new Set([...rubricsApplied, ...rubricsSkipped.map(x => x.name)]);
     const missing = routed.filter(skill => !accounted.has(skill));
     if (missing.length) problems.push(`Rubrics routed for this change but neither applied nor skipped: ${missing.join(', ')}. Load each skill (or fetch it with step=rubric), review the change against it, and list it in rubricsApplied; or declare it in rubricsSkipped with a reason.`);
-    const gitlab = target.provider === 'gitlab';
-    if (gitlab && items.some(x => x.path) && (!snapshot.refs?.base_sha || !snapshot.refs?.start_sha || snapshot.refs.head_sha !== snapshot.head)) problems.push('GitLab diff refs are unavailable or still being calculated; retry in a moment');
+    const host = hostOf(target);
+    problems.push(...(host.draftProblems?.(snapshot, items) ?? []));
     const findingIds = [];
     for (const item of items) {
       if (!item.path) {
@@ -95,10 +93,11 @@ export class Service {
       }
       if (item.suggestion !== undefined) {
         if (item.side !== 'RIGHT') { problems.push(`A suggestion replaces a line of the new file; ${item.path}:${item.line} is anchored on a removed line`); continue; }
-        // The block the author applies with one click; -0+0 is GitLab's "this line only".
-        item.body += `\n\n\`\`\`suggestion${gitlab ? ':-0+0' : ''}\n${item.suggestion}\n\`\`\``;
+        // The block the author applies with one click.
+        item.body += `\n\n${host.suggestionFence ?? '```suggestion'}\n${item.suggestion}\n\`\`\``;
       }
-      if (gitlab) item.oldPath = file.old_path;
+      const oldPath = file.old_path ?? file.oldPath;
+      if (oldPath) item.oldPath = oldPath;
       findingIds.push(hunkAt(entries, item.path, item.side, item.line));
     }
     // A review that never looked at part of the diff is the most common way findings are missed.
@@ -117,7 +116,7 @@ export class Service {
     if (current.head !== snapshot.head) throw new Error('Review changed while loading diffs; retry');
     return this.store.create({ kind: 'review', language, target, destination: this.providers.destination(target),
       snapshot: { head: snapshot.head, refs: snapshot.refs, title: snapshot.title, url: snapshot.url },
-      coverage: { hunkCount: entries.length, claims: coverage, summary: covered.summary, bulk: covered.bulk }, rubricsApplied, rubricsSkipped, deterministic: evidence,
+      coverage: { hunkCount: entries.length, claims: coverage, summary: covered.summary, bulk: covered.bulk }, rubricsApplied, rubricsSkipped,
       // Captured now so approval can show the code a comment lands on, without a second fetch.
       items: items.map(({ lineText, suggestion, ...x }, i) => ({ ...x, id: `R${i + 1}`, context: x.path ? anchorContext(files, x.path, x.line, x.side) : undefined })) });
   }
@@ -125,7 +124,7 @@ export class Service {
   async replyDraft({ target, language, replies }) {
     target = this.withProject(target);
     const snapshot = await this.openReview(target);
-    const gitlab = target.provider === 'gitlab';
+    const host = hostOf(target);
     const threads = [];
     for (let page = 1; page <= 5; page++) {
       const batch = await this.providers.discussions(target, page);
@@ -136,9 +135,9 @@ export class Service {
     const items = replies.map((reply, i) => {
       const thread = threads.find(t => String(t.id) === String(reply.threadId));
       if (!thread) { problems.push(`Unknown thread ${reply.threadId}: use the id of a discussion returned by step=read`); return null; }
-      if (reply.resolve && !gitlab) { problems.push(`Thread ${reply.threadId}: GitHub threads cannot be resolved through this API; reply, and resolve it in the browser`); return null; }
-      const first = gitlab ? thread.notes?.find(note => !note.system) : thread;
-      return { id: `R${i + 1}`, severity: 'reply', body: reply.body, replyTo: String(gitlab ? thread.id : thread.in_reply_to_id ?? thread.id), resolve: reply.resolve || undefined,
+      if (reply.resolve && !host.canResolve) { problems.push(`Thread ${reply.threadId}: ${host.label} threads cannot be resolved through this API; reply, and resolve it in the browser`); return null; }
+      const { first, replyTo } = host.thread(thread);
+      return { id: `R${i + 1}`, severity: 'reply', body: reply.body, replyTo: String(replyTo), resolve: reply.resolve || undefined,
         thread: { author: first?.author?.username ?? first?.user?.login, path: first?.position?.new_path ?? first?.path, line: first?.position?.new_line ?? first?.line, said: String(first?.body ?? '').replace(/\s+/g, ' ').slice(0, 200) } };
     });
     failWith(problems);

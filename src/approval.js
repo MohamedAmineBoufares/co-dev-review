@@ -29,9 +29,8 @@ const heading = draft => draft.kind === 'review'
 // Markdown the assistant shows verbatim: one block per item with its code, so the user can choose in the chat.
 const ICON = { blocker: '🔴', major: '🟠', minor: '🔵', suggestion: '⚪', reply: '↩' };
 const BULK = /^(rest|\*|all)$/i;
-// The approver decides with this in view: a comment written without the compiler having run reads differently.
-const evidenceLine = draft => (draft.deterministic ? `  \nEvidence: ${Object.entries(draft.deterministic).map(([pass, x]) => `${pass} ${x.runId ? 'ran' : `not run (${x.skipped})`}`).join(' · ')}` : '')
-  + (draft.coverage?.bulk ? `  \n${draft.coverage.bulk} of ${draft.coverage.hunkCount} hunks were claimed in bulk as ${draft.coverage.claims?.find(c => BULK.test(c.hunks.trim()))?.verdict ?? 'reviewed'}` : '');
+// The approver decides with this in view: hunks claimed in bulk were not each looked at.
+const evidenceLine = draft => (draft.coverage?.bulk ? `  \n${draft.coverage.bulk} of ${draft.coverage.hunkCount} hunks were claimed in bulk as ${draft.coverage.claims?.find(c => BULK.test(c.hunks.trim()))?.verdict ?? 'reviewed'}` : '');
 export function renderPreview(draft, onlyIds) {
   const items = draft.items.filter(item => !onlyIds || onlyIds.includes(item.id));
   const blocks = items.map(item => {

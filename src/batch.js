@@ -25,7 +25,7 @@ export async function reviewBatch(service, targets) {
     const target = service.withProject(given);
     const review = await providers.review(target);
     const page = await providers.diffs(target, 1);
-    const files = page.filter(file => !isGenerated(file.new_path || file.filename));
+    const files = page.filter(file => !isGenerated(file.new_path || file.filename || file.path));
     const lines = files.reduce((n, file) => n + String(file.diff ?? file.patch ?? '').split('\n').filter(line => /^[+-](?![+-]{2})/.test(line)).length, 0);
     const flags = suggestRubrics(changedPaths(files)).rubrics.map(r => r.id).filter(id => ['security', 'data', 'pipeline', 'build'].includes(id));
     const last = (await store.reviewHistory(providers.destination(target), target.number))[0]?.draft.snapshot?.head;

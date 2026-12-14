@@ -4,37 +4,31 @@ import { z } from 'zod';
 import { loadConfig, redactSecrets } from './config.js';
 import { relaunchWithExtraCa } from './ca.js';
 import { Service } from './service.js';
-import { version, workflow } from './instructions.js';
-import { localDiff } from './local.js';
-import { runChecks, runnerNames } from './checks.js';
-import { blastRadius } from './blast-radius.js';
-import { runTests } from './tests.js';
+import { version, workflow, describeSetup } from './instructions.js';
+import { hostNames } from './hosts/index.js';
 import { pipelineReport } from './pipeline.js';
 import { loadTemplates, renderTemplate } from './templates.js';
 import { draftSummary, sliceLines, withDesignLinks } from './compact.js';
 import { readSkills } from './repo-skills.js';
 import { record, summarize } from './trace.js';
-import { Worktrees, gitRefs, packageManagers } from './worktree.js';
-import { Runs } from './runs.js';
 import { randomUUID } from 'node:crypto';
 import { approveInChat, approveInBrowser, supportsForm, supportsUrl, renderPreview, approveFromConversation, reviseItem } from './approval.js';
 import { trackerNames, defaultTracker, resolveTicket } from './trackers.js';
-import { reviewContext, sonarReport, sections } from './review-context.js';
+import { reviewContext, sonarReport } from './review-context.js';
 import { parseTarget } from './target.js';
 import { Finder } from './find.js';
 import { ledger, expandIds } from './hunks.js';
 import { reviewBatch, ticketBatch } from './batch.js';
 
 const config = loadConfig();
+const setup = describeSetup(config);
 // Behind a TLS-intercepting proxy the real server is the child; this process only relays stdio.
 const relaunched = relaunchWithExtraCa(config);
 if (relaunched) process.exit(await relaunched);
-const runs = new Runs();
-const service = new Service(config, { runs });
-const worktrees = new Worktrees(config);
-const finder = new Finder(config, service.providers, worktrees);
+const service = new Service(config);
+const finder = new Finder(service.providers);
 // A URL, a bare number or the object: whatever the user pasted is turned into the object before validation.
-const makeTarget = () => z.preprocess(value => parseTarget(value, config), z.object({ provider: z.enum(['gitlab', 'github']), project: z.string().min(1).optional().describe('GitLab ID/path or GitHub owner/repository; defaults to the configured project'), number: z.number().int().positive() }, { invalid_type_error: 'target is the MR/PR URL, its number, or { provider, project?, number }' }))
+const makeTarget = () => z.preprocess(value => parseTarget(value, config), z.object({ provider: z.enum(hostNames), project: z.string().min(1).optional().describe('The repository as the host names it (GitLab id or path, GitHub owner/repository); defaults to the configured project'), number: z.number().int().positive() }, { invalid_type_error: 'target is the MR/PR URL, its number, or { provider, project?, number }' }))
   .describe('The MR/PR: its URL, its number for the configured project, or { provider: "gitlab"|"github", project?, number }');
 const target = makeTarget();
 const page = z.coerce.number().int().min(1).max(1000).default(1);
@@ -60,12 +54,8 @@ const coverage = z.array(z.object({
   verdict: z.enum(['finding', 'reviewed-clean', 'not-applicable']),
   note: z.string().trim().max(500).optional().describe('Required in practice for not-applicable: say why the hunk needs no judgement'),
 }), { required_error: 'coverage is required: one { hunks, verdict } claim per hunk id (hunks "7.*" covers a whole file). Hunks you comment on are covered already; { hunks: "rest", verdict: "reviewed-clean" } covers everything you read and found clean' }).min(1).describe('A verdict for every hunk. Hunks you comment on and generated files are covered automatically; the draft is rejected while any other hunk is unaccounted for.');
-const passEvidence = () => z.object({ runId: id().optional().describe('runId returned by the step for this same target'), skipped: z.string().trim().min(20).max(500).optional().describe('Why the pass could not be run; shown to the approver') }).strict()
-  .refine(value => Boolean(value.runId) !== Boolean(value.skipped), 'Give runId or skipped, not both');
-const deterministic = z.object({ checks: passEvidence().optional(), blastRadius: passEvidence().optional(), tests: passEvidence().optional() })
-  .describe('Leave out: the server finds the checks, blast_radius and tests runs recorded for this review head, and tells the approver which were not run. Give { skipped: "<reason>" } for a pass only to explain why it could not run.');
 
-const server = new McpServer({ name: 'co-dev-review', version }, { instructions: workflow });
+const server = new McpServer({ name: 'co-dev-review', version }, { instructions: workflow(setup) });
 // Models send the old { request: {...} } wrapper, a JSON string, or null for "not given". None of that is worth a retry.
 function repair(raw) {
   let args = raw && typeof raw === 'object' && raw.request !== undefined ? raw.request : raw;
@@ -84,7 +74,7 @@ function tool(name, description, inputSchema, callback, { readOnly = true, steps
       const result = await callback(args);
       record(summarize(name, traced, result));
       // Compact JSON: indentation alone is about a quarter of every response, paid in every client's context.
-      // Redacted as a whole: results carry error text as data too (sections, verify, read_file paths).
+      // Redacted as a whole: results carry error text as data too (sections, read_file paths).
       return { content: [{ type: 'text', text: redactSecrets(config, JSON.stringify(result)) }] };
     } catch (error) {
       const message = redactSecrets(config, error instanceof Error ? error.message : 'Operation failed');
@@ -180,42 +170,30 @@ const savedSteps = [
   z.object({ step: z.literal('view_draft'), draftId: id() }),
   z.object({ step: z.literal('publish'), draftId: id() }),
 ];
-const diffMode = z.enum(['working', 'staged', 'branch']).default('working').describe('Local reviews only: which local changes to read');
-const diffBase = z.string().default('HEAD').describe('Local reviews only: the comparison ref, e.g. origin/develop for mode=branch');
-const detail = z.enum(['summary', 'full']).default('summary').describe('summary keeps results short; full returns every finding or caller');
-const inWorktree = target.optional().describe('Remote MR/PR prepared with step=checkout or step=verify; omit for the local checkout');
-workflowTool('review_work', 'Review local changes before pushing, or a GitLab MR / GitHub PR. For several at once, step=batch sizes each one and says which model effort it needs. Start with step=read and follow the "next" field of each result; an error lists everything to fix. The assistant examines the code and drafts French/English comments; nothing is posted until the user approves the saved draft. These steps support one review; they are not separate tools.', [
-  z.object({ step: z.literal('read'), target: target.optional(), page, mode: diffMode, base: diffBase,
+workflowTool('review_work', `Review ${setup.reviews}, through the host's API only: nothing is checked out or installed. For several at once, step=batch sizes each one and says which model effort it needs. Start with step=read and follow the "next" field of each result; an error lists everything to fix. The assistant examines the code and drafts French/English comments; nothing is posted until the user approves the saved draft. These steps support one review; they are not separate tools.`, [
+  z.object({ step: z.literal('read'), target, page,
     since: z.string().regex(/^(last|[0-9a-f]{7,40})$/i, 'since is "last" or a commit sha').optional().describe('Re-review: "last" returns only what changed since the head of your previous draft of this MR/PR (or since a given commit sha), with that draft\'s comments') }),
-  z.object({ step: z.literal('read_file'), target: target.describe('The MR/PR. A local review has no read_file: open files with the host\'s own file tools'), path: z.string().min(1).optional().describe('One repository-relative path; a near miss (wrong root, alias, case) is resolved for you'), paths: z.array(z.string().min(1)).min(1).max(20).optional().describe('Several paths in one call, e.g. the callers to read before refuting a finding; one failing path does not fail the others'),
+  z.object({ step: z.literal('read_file'), target, path: z.string().min(1).optional().describe('One repository-relative path; a near miss (wrong root, alias, case) is resolved for you'), paths: z.array(z.string().min(1)).min(1).max(20).optional().describe('Several paths in one call, e.g. the callers to read before refuting a finding; one failing path does not fail the others'),
     hunks: z.string().trim().min(1).optional().describe('Instead of a path: hunk ids such as "3.2" or "3.*", to read each hunk with the code around it'), context: z.coerce.number().int().min(0).max(300).default(30).describe('Lines to show before and after each of hunks'),
     ref: z.string().min(1).optional().describe('Commit to read at; defaults to the review head'), lines: lineRange.optional().describe('Line range such as "120-220", "120-" or "-80", applied to every requested file; read only what you need. Without it, files longer than 1500 lines are cut with a continuation hint') }),
   z.object({ step: z.literal('find'), target, path: z.string().min(1).max(300).optional().describe('A file name or partial path, e.g. "useColumnsDef" or "utils/date.ts": returns the paths that exist at the review head'), query: z.string().min(2).max(200).optional().describe('Exact text to search the repository for, e.g. a function name, to find callers outside the diff') }),
   z.object({ step: z.literal('rubric'), names: z.array(z.string().min(1).max(64)).min(1).max(8).describe('Rubric or repository skill names from the read result, e.g. ["review-react-ts", "house-style"]') }),
   z.object({ step: z.literal('pipeline'), target }),
-  z.object({ step: z.literal('checkout'), target, packageManager: z.enum(packageManagers).default('auto').describe('auto links your checkout\'s node_modules when the change touches no lockfile or package.json, else installs with the lockfile\'s manager; link, pnpm, npm or yarn force one; none skips dependencies'), install: z.boolean().default(true).describe('Install dependencies from the lockfile (lifecycle scripts skipped) when node_modules is missing or the lockfile changed') }),
-  z.object({ step: z.literal('checks'), target: inWorktree, mode: diffMode, base: diffBase, only: z.array(z.enum(runnerNames)).optional().describe('Restrict which runners execute; omit to run every one that is available'), detail }),
-  z.object({ step: z.literal('blast_radius'), target: inWorktree, mode: diffMode, base: diffBase, detail, symbols: z.array(z.string().min(1).max(64)).max(10).optional().describe('Expand every caller of these symbols only') }),
-  z.object({ step: z.literal('tests'), target: inWorktree, mode: diffMode, base: diffBase }),
-  z.object({ step: z.literal('verify'), target, packageManager: z.enum(packageManagers).default('auto'), install: z.boolean().default(true), tests: z.boolean().default(true).describe('Also run the unit tests related to the change') }),
   z.object({ step: z.literal('batch'), targets: z.array(makeTarget()).min(1).max(20).optional().describe('Several MRs/PRs to size for a bulk review, each a URL, a number or an object; omit for the open ones of the configured project') }),
-  z.object({ step: z.literal('prepare_comments'), target, language, items: z.array(finding, { required_error: 'items is required: the findings to post, each with body, severity, confidence and, for an inline comment, path plus lineText. For a clean review send one general comment (no path, severity suggestion, confidence confirmed) saying what was checked and found clean' }).min(1).max(100), coverage, rubricsApplied: z.array(z.string().trim().min(1).max(64), { required_error: 'rubricsApplied is required: copy read.rubrics.requiredSkills, minus anything listed in rubricsSkipped, plus the repoSkills you read' }).max(20).describe('The skills you actually read and applied: copy read.rubrics.requiredSkills, minus anything listed in rubricsSkipped, plus the repoSkills you read, e.g. ["review-react-ts", "house-style"]'), rubricsSkipped: z.array(z.object({ name: z.string().trim().min(1).max(64), reason: z.string().trim().min(15).max(300) })).max(20).default([]).describe('Routed rubrics you deliberately did not apply, each with a reason the approver sees'), deterministic: deterministic.optional(), approval: approvalChoice }),
+  z.object({ step: z.literal('prepare_comments'), target, language, items: z.array(finding, { required_error: 'items is required: the findings to post, each with body, severity, confidence and, for an inline comment, path plus lineText. For a clean review send one general comment (no path, severity suggestion, confidence confirmed) saying what was checked and found clean' }).min(1).max(100), coverage, rubricsApplied: z.array(z.string().trim().min(1).max(64), { required_error: 'rubricsApplied is required: copy read.rubrics.requiredSkills, minus anything listed in rubricsSkipped, plus the repoSkills you read' }).max(20).describe('The skills you actually read and applied: copy read.rubrics.requiredSkills, minus anything listed in rubricsSkipped, plus the repoSkills you read, e.g. ["review-react-ts", "house-style"]'), rubricsSkipped: z.array(z.object({ name: z.string().trim().min(1).max(64), reason: z.string().trim().min(15).max(300) })).max(20).default([]).describe('Routed rubrics you deliberately did not apply, each with a reason the approver sees'), approval: approvalChoice }),
   z.object({ step: z.literal('prepare_replies'), target, language, replies: z.array(z.object({
     threadId: z.coerce.string().trim().min(1).max(64).describe('id of a discussion returned by step=read'), body: text().describe('The reply, in the selected language'),
     resolve: z.boolean().optional().describe('Also resolve the thread (GitLab only)') })).min(1).max(50).describe('Replies to existing review threads, e.g. after fixing what a reviewer asked'), approval: approvalChoice }),
   ...savedSteps,
 ], async r => {
-  if (r.step === 'read') return r.target ? reviewContext(service.providers, service.withProject(r.target), r.page, worktrees, { store: service.store, since: r.since?.toLowerCase() }) : localDiff(config, r);
+  if (r.step === 'read') return reviewContext(service.providers, service.withProject(r.target), r.page, { store: service.store, since: r.since?.toLowerCase() });
   if (r.step === 'read_file') return readFiles(r);
   if (r.step === 'find') {
     if (!r.path && !r.query) throw new Error('Give path (a file name or partial path) and/or query (exact text to search for)');
     return finder.find(r.target, await service.providers.review(r.target), r);
   }
-  if (r.step === 'rubric') return readSkills(config, r.names);
+  if (r.step === 'rubric') return readSkills(r.names);
   if (r.step === 'pipeline') return pipelineReport(service.providers, r.target);
-  if (r.step === 'checkout') return worktrees.prepare(service.providers, r.target, { install: r.install, packageManager: r.packageManager });
-  if (r.step === 'checks' || r.step === 'blast_radius' || r.step === 'tests') return deterministicPass(r);
-  if (r.step === 'verify') return verify(r);
   if (r.step === 'batch') return reviewBatch(service, r.targets ?? await openReviews());
   if (r.step === 'prepare_comments') { const draft = await service.reviewDraft(r); return preview(draft, await requestApproval(draft, r.approval)); }
   if (r.step === 'prepare_replies') { const draft = await service.replyDraft(r); return preview(draft, await requestApproval(draft, r.approval)); }
@@ -235,7 +213,7 @@ async function openReviews() {
 async function readFiles(r) {
   if (!r.path && !r.paths && !r.hunks) throw new Error('Give path for one file, paths for up to 20, or hunks such as "3.2" to read around a hunk');
   const ref = r.ref ?? (await service.providers.review(r.target)).head;
-  const source = async file => await worktrees.source(r.target, file, ref) ?? await service.providers.source(r.target, file, ref);
+  const source = file => service.providers.source(r.target, file, ref);
   const read = async (file, lines = r.lines) => {
     try { return sliceLines(await source(file), lines); }
     catch (error) {
@@ -257,40 +235,6 @@ async function readFiles(r) {
   return settle(r.paths.map(file => ({ file })), r.paths.map(file => read(file)));
 }
 
-// Runs a deterministic pass and records what it analysed, so the draft can prove it ran on this review.
-async function deterministicPass(r) {
-  const worktree = r.target ? await worktrees.at(r.target) : null;
-  const scoped = worktree ? { ...config, REVIEW_REPO_ROOT: worktree.path } : config;
-  const shared = { only: r.only, detail: r.detail, symbols: r.symbols };
-  const options = worktree ? { mode: 'branch', base: worktree.base, ...shared } : { mode: r.mode, base: r.base, ...shared };
-  const result = r.step === 'checks' ? await runChecks(scoped, options) : r.step === 'tests' ? await runTests(scoped, options) : await blastRadius(scoped, options);
-  const refs = await gitRefs(scoped.REVIEW_REPO_ROOT, options.base);
-  const summary = r.step === 'checks'
-    ? Object.fromEntries(Object.entries(result.runners ?? {}).map(([name, x]) => [name, x.status === 'ran' ? `${x.onChangedLines?.length ?? 0} on changed lines` : x.status]))
-    : r.step === 'tests' ? Object.fromEntries(result.projects.map(p => [p.project, p.status === 'passing' || p.status === 'failing' ? `${p.passed}/${p.total} passed` : p.status]))
-    : { symbols: result.symbolsInspected, callers: result.symbols?.reduce((n, s) => n + s.callerCount, 0) ?? 0 };
-  const entry = await runs.record({ kind: r.step, target: r.target, root: scoped.REVIEW_REPO_ROOT, mode: options.mode, head: refs.head, base: refs.base, changedFileCount: result.changedFileCount, summary });
-  return { runId: entry.id, analysedHead: refs.head, worktree: worktree?.path, ...result,
-    evidence: r.target ? 'Recorded: prepare_comments finds this run by itself while the review head does not move.' : 'Local run: it is evidence for a remote review only when run with its target, in the review worktree.' };
-}
-
-// Five sequential calls became the slowest part of a remote review. One call runs pipeline and checkout
-// together, then the three passes in the worktree, and records them for prepare_comments.
-async function verify(r) {
-  const first = await sections({
-    pipeline: () => pipelineReport(service.providers, r.target),
-    checkout: () => worktrees.prepare(service.providers, r.target, { install: r.install, packageManager: r.packageManager }),
-  });
-  const fields = { checks: 'checks', blastRadius: 'blast_radius', ...(r.tests ? { tests: 'tests' } : {}) };
-  const passes = first.checkout.error
-    ? Object.fromEntries(Object.keys(fields).map(field => [field, { error: `checkout failed: ${first.checkout.error}` }]))
-    : await sections(Object.fromEntries(Object.entries(fields).map(([field, step]) => [field, () => deterministicPass({ step, target: r.target })])));
-  const deterministic = Object.fromEntries(Object.entries(passes).map(([field, x]) => [field, x.data ? { runId: x.data.runId } : { skipped: `step=${fields[field]} could not run: ${x.error}`.slice(0, 500) }]));
-  return { ...first, ...passes, deterministic,
-    next: ['Triage every checks finding on a changed line', 'Check the blast-radius callers of each changed contract (symbols=[name] lists them all)', 'Quote failing tests and failing pipeline stages as findings', 'step=prepare_comments: the runs above are found automatically; pass deterministic only for a pass that shows skipped here'],
-    note: 'A pass with an error proves nothing about the code; its skip reason is shown to the approver.' };
-}
-
 const plannedTask = z.object({
   title: z.string().trim().min(1).max(255),
   description: text().describe("Final task description in the tracker's format (Azure DevOps HTML, Jira wiki markup, GitHub Markdown): scope, completion criteria, dependencies and estimate assumptions"),
@@ -298,9 +242,9 @@ const plannedTask = z.object({
   assignedTo: z.string().trim().min(1).max(256).optional().describe('Azure: email or unique name; Jira Cloud: accountId (Server: user name); GitHub: login. Defaults to AZURE_DEVOPS_ASSIGNEE, JIRA_ASSIGNEE or GITHUB_ASSIGNEE'),
 });
 const ticketRef = z.preprocess(value => (typeof value === 'number' ? String(value) : value), z.string().trim().regex(/^(?:[A-Za-z][A-Za-z0-9_]+-\d+|(?:[\w.-]+\/[\w.-]+)?#\d+|\d+)$/, 'Ticket ids look like 42 (Azure), PROJ-123 (Jira) or owner/repo#45 (GitHub)'))
-  .describe('Azure work item id (42), Jira key (PROJ-123) or GitHub issue (owner/repo#45, or #45 with GITHUB_REPO)');
+  .describe(`Ticket id: ${setup.ticketIds}`);
 const trackerChoice = z.enum(trackerNames).optional().describe(`Ticket tracker; inferred from the id, else ${defaultTracker(config)} (TICKET_TRACKER)`);
-workflowTool('plan_ticket_tasks', 'Works with Azure DevOps, Jira and GitHub Issues. Turn a ticket into clear implementation and testing tasks with estimated hours, created under it after approval (Azure child Tasks, Jira sub-tasks, GitHub sub-issues). Use step=search to find tickets: WIQL or a saved query id for Azure, JQL or a filter id for Jira, a search query for GitHub. step=read returns the ticket, its children and discussion. step=prepare saves the plan for approval. step=batch sizes several tickets for a bulk decomposition.', [
+workflowTool('plan_ticket_tasks', `Tickets here: ${setup.ticketIds}. Turn a ticket into clear implementation and testing tasks with estimated hours, created under it after approval (Azure child Tasks, Jira sub-tasks, GitHub sub-issues). Use step=search to find tickets: WIQL or a saved query id for Azure, JQL or a filter id for Jira, a search query for GitHub. step=read returns the ticket, its children and discussion. step=prepare saves the plan for approval. step=batch sizes several tickets for a bulk decomposition.`, [
   z.object({
     step: z.literal('search'), tracker: trackerChoice,
     query: z.string().trim().min(1).max(4000).optional().describe('Azure: WIQL (supports @project, @Me). Jira: JQL, e.g. "assignee = currentUser() AND statusCategory != Done". GitHub: issue search, e.g. "is:open assignee:@me label:bug" (repo:GITHUB_REPO is added when no repo/org is named)'),
@@ -344,7 +288,7 @@ tool('review_sonar', 'Inspect a PR/MR and its Sonar quality gate, coverage, dupl
   // Review metadata only: the diff is review_work's job, and sending it again doubled every Sonar call.
   const { raw, ...review } = await service.providers.review(target);
   const report = await sonarReport(service.providers, { project, pullRequest: String(target.number), page }, ruleKey, { full });
-  const source = filePath ? sliceLines(await worktrees.source(target, filePath, review.head) ?? await service.providers.source(target, filePath, review.head), lines) : undefined;
+  const source = filePath ? sliceLines(await service.providers.source(target, filePath, review.head), lines) : undefined;
   return { review: { title: review.title, url: review.url, head: review.head, sourceBranch: review.sourceBranch, targetBranch: review.targetBranch, state: review.state }, sonar: report, source, note: 'Sonar data is scoped to this PR/MR number. Its analysis commit has not been verified against the current head. Inspect rules and code, apply authorized fixes in the matching local checkout, run relevant tests, and verify a new analysis before claiming Sonar is resolved.' };
 });
 server.registerPrompt('review_workflow', { description: 'Evidence-based bilingual review with ticket verification, Sonar analysis, and explicit human approval', argsSchema: { language: language.optional() } }, ({ language = 'en' }) => ({ messages: [{ role: 'user', content: { type: 'text', text: `${workflow}\nPublication language: ${language}` } }] }));
@@ -355,7 +299,7 @@ for (const template of templates.values()) {
   if (template.partial || template.name === 'review_workflow') continue;
   const argsSchema = Object.fromEntries(template.args.map(arg => [arg.name, arg.required ? z.string().min(1).describe(arg.description) : z.string().optional().describe(arg.description)]));
   server.registerPrompt(template.name, { title: template.title, description: template.description, argsSchema },
-    values => ({ messages: [{ role: 'user', content: { type: 'text', text: renderTemplate(templates, template.name, values) } }] }));
+    values => ({ messages: [{ role: 'user', content: { type: 'text', text: renderTemplate(templates, template.name, { ...setup, ...values }) } }] }));
 }
 
 await server.connect(new StdioServerTransport());

@@ -5,9 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Store, digest } from '../src/store.js';
 import { Service, anchors } from '../src/service.js';
-import { Runs } from '../src/runs.js';
 
-const skippedPasses = { checks: { skipped: 'No local checkout of this repository.' }, blastRadius: { skipped: 'No local checkout of this repository.' } };
 async function fixture(t) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'co-dev-test-'));
   t.after(async () => {
@@ -25,10 +23,10 @@ async function fixture(t) {
     ticket: async () => ({ id: 3, rev: 1 + state.posts.length, fields: { 'System.WorkItemType': 'Bug', 'System.Title': 'Bug' } }),
     createTask: async (_parent, item) => { state.posts.push(item); return { id: state.posts.length }; },
   };
-  const runs = new Runs(path.join(root, 'runs'));
-  const service = new Service({}, { store, providers, runs, routeRubrics: () => [] });
-  const draft = () => service.reviewDraft({ target: { provider: 'gitlab', number: 1 }, language: 'fr', items: [{ body: 'Corriger ce défaut.', severity: 'blocker', path: 'new.js', line: 1, side: 'RIGHT' }, { body: 'Suggestion facultative.', severity: 'minor' }], coverage: [{ hunks: '1.1', verdict: 'finding' }], deterministic: skippedPasses });
-  return { store, state, providers, service, draft, runs };
+
+  const service = new Service({}, { store, providers, routeRubrics: () => [] });
+  const draft = () => service.reviewDraft({ target: { provider: 'gitlab', number: 1 }, language: 'fr', items: [{ body: 'Corriger ce défaut.', severity: 'blocker', path: 'new.js', line: 1, side: 'RIGHT' }, { body: 'Suggestion facultative.', severity: 'minor' }], coverage: [{ hunks: '1.1', verdict: 'finding' }] });
+  return { store, state, providers, service, draft };
 }
 test('unapproved drafts cannot publish', async t => {
   const { service, draft, state } = await fixture(t);
@@ -77,9 +75,9 @@ test('uncertain remote writes are never retried automatically', async t => {
 });
 test('invalid diff lines are rejected before saving', async t => {
   const { service } = await fixture(t);
-  await assert.rejects(service.reviewDraft({ target: { provider: 'gitlab', number: 1 }, language: 'en', items: [{ body: 'x', path: 'new.js', line: 9, side: 'RIGHT' }], coverage: [{ hunks: '1.1', verdict: 'finding' }], deterministic: skippedPasses }), /Invalid or unavailable/);
+  await assert.rejects(service.reviewDraft({ target: { provider: 'gitlab', number: 1 }, language: 'en', items: [{ body: 'x', path: 'new.js', line: 9, side: 'RIGHT' }], coverage: [{ hunks: '1.1', verdict: 'finding' }] }), /Invalid or unavailable/);
   // An unchanged line shown in the hunk is a valid place for a comment; the provider needs both of its numbers.
-  const d = await service.reviewDraft({ target: { provider: 'gitlab', number: 1 }, language: 'en', items: [{ body: 'x', severity: 'minor', path: 'new.js', line: 2, side: 'RIGHT' }], coverage: [], deterministic: skippedPasses });
+  const d = await service.reviewDraft({ target: { provider: 'gitlab', number: 1 }, language: 'en', items: [{ body: 'x', severity: 'minor', path: 'new.js', line: 2, side: 'RIGHT' }], coverage: [] });
   assert.deepEqual([d.items[0].unchanged, d.items[0].oldLine, d.items[0].line], [true, 2, 2]);
 });
 test('diff parser handles content starting with plus/minus characters', () => {
@@ -107,10 +105,10 @@ test('draft paths cannot escape the store', async t => {
 });
 test('a draft that leaves part of the diff unaccounted for is rejected', async t => {
   const { service } = await fixture(t);
-  await assert.rejects(service.reviewDraft({ target: { provider: 'gitlab', number: 1 }, language: 'en', coverage: [], deterministic: skippedPasses,
+  await assert.rejects(service.reviewDraft({ target: { provider: 'gitlab', number: 1 }, language: 'en', coverage: [],
     items: [{ body: 'x', severity: 'minor' }] }), /No verdict for 1 of 1 hunks/);
   // The hunk a comment is anchored in is covered by that comment.
-  const d = await service.reviewDraft({ target: { provider: 'gitlab', number: 1 }, language: 'en', coverage: [], deterministic: skippedPasses, items: [{ body: 'x', severity: 'minor', path: 'new.js', line: 1, side: 'RIGHT' }] });
+  const d = await service.reviewDraft({ target: { provider: 'gitlab', number: 1 }, language: 'en', coverage: [], items: [{ body: 'x', severity: 'minor', path: 'new.js', line: 1, side: 'RIGHT' }] });
   assert.deepEqual(d.coverage.summary, { finding: 1 });
 });
 test('approved review comments keep the diff context shown at approval time', async t => {
@@ -120,34 +118,6 @@ test('approved review comments keep the diff context shown at approval time', as
   assert.match(d.items[0].context.snippet, /\+new/);
   assert.equal(d.coverage.hunkCount, 1);
   assert.deepEqual(d.rubricsApplied, [], 'an undeclared rubric list is stored as empty, never omitted, so approval can show it');
-});
-
-test('a draft must carry deterministic evidence or an explicit skip', async t => {
-  const { service, runs, state } = await fixture(t);
-  const request = { target: { provider: 'gitlab', number: 1 }, language: 'en', items: [{ body: 'x', severity: 'minor' }], coverage: [{ hunks: '1.1', verdict: 'reviewed-clean' }] };
-  // Left out, the passes are looked up; none recorded means "not run", which the approver sees.
-  assert.match((await service.reviewDraft(request)).deterministic.checks.skipped, /step=checks was not run on this head/);
-  const recorded = await runs.record({ kind: 'checks', target: request.target, mode: 'branch', head: state.head, base: 'base', changedFileCount: 1, summary: {} });
-  const found = await service.reviewDraft(request);
-  assert.equal(found.deterministic.checks.runId, recorded.id, 'a run recorded for this review head is found without its id');
-  assert.match(found.deterministic.blastRadius.skipped, /was not run/);
-  const d = await service.reviewDraft({ ...request, deterministic: skippedPasses });
-  assert.equal(d.deterministic.checks.skipped, skippedPasses.checks.skipped, 'a skip reason reaches the approver');
-});
-test('only runs on the review head and base count as deterministic evidence', async t => {
-  const { service, runs, state } = await fixture(t);
-  const request = { target: { provider: 'gitlab', number: 1 }, language: 'en', items: [{ body: 'x', severity: 'minor' }], coverage: [{ hunks: '1.1', verdict: 'reviewed-clean' }] };
-  const run = (kind, extra = {}) => runs.record({ kind, mode: 'branch', head: state.head, base: 'base', changedFileCount: 1, summary: { tsc: '0 on changed lines' }, ...extra });
-  const good = { checks: { runId: (await run('checks')).id }, blastRadius: { runId: (await run('blast_radius')).id } };
-  const d = await service.reviewDraft({ ...request, deterministic: good });
-  assert.equal(d.deterministic.checks.runId, good.checks.runId);
-  assert.deepEqual(d.deterministic.checks.summary, { tsc: '0 on changed lines' });
-  await assert.rejects(service.reviewDraft({ ...request, deterministic: { ...good, checks: { runId: (await run('checks', { head: 'other' })).id } } }), /not the review head/);
-  await assert.rejects(service.reviewDraft({ ...request, deterministic: { ...good, checks: { runId: (await run('checks', { base: 'develop' })).id } } }), /review's base/);
-  await assert.rejects(service.reviewDraft({ ...request, deterministic: { ...good, checks: { runId: (await run('checks', { mode: 'working' })).id } } }), /review's base/);
-  await assert.rejects(service.reviewDraft({ ...request, deterministic: { ...good, checks: { runId: (await run('checks', { changedFileCount: 0 })).id } } }), /no changed files/);
-  await assert.rejects(service.reviewDraft({ ...request, deterministic: { checks: good.blastRadius, blastRadius: good.blastRadius } }), /not checks/);
-  await assert.rejects(service.reviewDraft({ ...request, deterministic: { ...good, checks: { runId: '11111111-1111-1111-1111-111111111111' } } }), /Unknown run/);
 });
 
 test('in-chat approval posts exactly the ticked items', async t => {
@@ -195,17 +165,6 @@ test('the browser approval page applies edits, posts the selection, and refuses 
   assert.equal(state.posts.length, 1);
 });
 
-test('test-run evidence is optional, but checked like the others when given', async t => {
-  const { service, runs, state } = await fixture(t);
-  const request = { target: { provider: 'gitlab', number: 1 }, language: 'en', items: [{ body: 'x', severity: 'minor' }], coverage: [{ hunks: '1.1', verdict: 'reviewed-clean' }] };
-  const run = (kind, extra = {}) => runs.record({ kind, mode: 'branch', head: state.head, base: 'base', changedFileCount: 1, summary: {}, ...extra });
-  const passes = { checks: { runId: (await run('checks')).id }, blastRadius: { runId: (await run('blast_radius')).id } };
-  assert.equal((await service.reviewDraft({ ...request, deterministic: passes })).deterministic.tests, undefined);
-  const withTests = await service.reviewDraft({ ...request, deterministic: { ...passes, tests: { runId: (await run('tests')).id } } });
-  assert.ok(withTests.deterministic.tests.runId);
-  await assert.rejects(service.reviewDraft({ ...request, deterministic: { ...passes, tests: { runId: (await run('tests', { head: 'old' })).id } } }), /not the review head/);
-});
-
 test('conversation approval posts only the named items of a draft that was shown and is unchanged', async t => {
   const { draft, service, store, state } = await fixture(t);
   const { renderPreview, approveFromConversation } = await import('../src/approval.js');
@@ -239,9 +198,9 @@ test('a draft edited after it was shown must be shown again; revise does that', 
 });
 
 test('every routed rubric must be applied or skipped with a reason', async t => {
-  const { store, providers, runs } = await fixture(t);
-  const service = new Service({}, { store, providers, runs });
-  const request = { target: { provider: 'gitlab', number: 1 }, language: 'en', items: [{ body: 'x', severity: 'minor' }], coverage: [{ hunks: '1.1', verdict: 'reviewed-clean' }], deterministic: skippedPasses };
+  const { store, providers } = await fixture(t);
+  const service = new Service({}, { store, providers });
+  const request = { target: { provider: 'gitlab', number: 1 }, language: 'en', items: [{ body: 'x', severity: 'minor' }], coverage: [{ hunks: '1.1', verdict: 'reviewed-clean' }] };
   await assert.rejects(service.reviewDraft({ ...request, rubricsApplied: ['review-mr'] }), /neither applied nor skipped: review-correctness, review-complexity, review-design/);
   const d = await service.reviewDraft({ ...request, rubricsApplied: ['review-correctness', 'review-complexity', 'review-react-ts'], rubricsSkipped: [{ name: 'review-design', reason: 'One-line config change' }, { name: 'review-tests', reason: 'No behaviour changed here' }] });
   assert.equal(d.rubricsSkipped[1].name, 'review-tests', 'skips are stored for the approver');
@@ -250,7 +209,7 @@ test('every routed rubric must be applied or skipped with a reason', async t => 
 test('inline comments anchor on the text of the changed line, not a counted number', async t => {
   const { service, providers } = await fixture(t);
   providers.diffs = async () => [{ new_path: 'new.js', old_path: 'new.js', diff: '@@ -1,3 +1,5 @@\n a\n+const x = 1;\n b\n+return x;\n+const x = 1;' }];
-  const request = { target: { provider: 'gitlab', number: 1 }, language: 'en', coverage: [{ hunks: '1.1', verdict: 'finding' }], deterministic: skippedPasses };
+  const request = { target: { provider: 'gitlab', number: 1 }, language: 'en', coverage: [{ hunks: '1.1', verdict: 'finding' }] };
   const d = await service.reviewDraft({ ...request, items: [{ body: 'r', severity: 'minor', path: 'new.js', lineText: '  return x;', side: 'RIGHT' }, { body: 'c', severity: 'minor', path: 'new.js', lineText: 'const x = 1;', line: 4, side: 'RIGHT' }] });
   assert.equal(d.items[0].line, 4, 'found by text');
   assert.equal(d.items[0].lineText, undefined, 'the text is only used to resolve the anchor');
@@ -264,10 +223,8 @@ test('token values are redacted wherever they appear, including inside result da
   const { redactSecrets } = await import('../src/config.js');
   const { summarize } = await import('../src/trace.js');
   const config = { GITLAB_TOKEN: 'glpat-secret123', GITLAB_URL: 'https://gitlab.example.com', SONAR_TOKEN: '' };
-  const result = { checkout: { error: 'Remote "origin" of REVIEW_REPO_ROOT is https://oauth2:glpat-secret123@gitlab.example.com/g/r, not g/other' } };
+  const result = { pipeline: { error: 'GET https://oauth2:glpat-secret123@gitlab.example.com/api/v4/projects/g%2Fr failed' } };
   assert.equal(redactSecrets(config, JSON.stringify(result)).includes('glpat-secret123'), false);
   assert.match(redactSecrets(config, 'token glpat-secret123 here'), /token \[REDACTED\] here/);
   assert.equal(redactSecrets(config, 'nothing to hide'), 'nothing to hide', 'an empty token value never matches');
-  const entry = summarize('review_work', { request: { step: 'verify', target: { provider: 'gitlab', number: 1 } } }, { ...result, pipeline: { error: 'x' }, deterministic: { checks: { skipped: 'checkout failed' } } });
-  assert.deepEqual([entry.install, entry.pipeline, entry.runs], ['error', 'error', { checks: 'skipped' }], 'the trace keeps statuses, never error text');
 });

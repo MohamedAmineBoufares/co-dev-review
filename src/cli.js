@@ -9,8 +9,8 @@ import { doctor } from './doctor.js';
 import { init, uninstall, importConfig } from './init.js';
 import { clients } from './clients.js';
 import { linkSkills } from './skill-links.js';
-import { listWorktrees, removeWorktree } from './worktree.js';
 import { loadTemplates, renderTemplate, templateDirs } from './templates.js';
+import { describeSetup } from './instructions.js';
 import { relaunchWithExtraCa } from './ca.js';
 
 // One line per server call, grouped by what was being reviewed, so a review's protocol is
@@ -28,21 +28,15 @@ function renderTrace(events) {
     else switch (e.step) {
       case 'read':
         detail = e.ticket ? `ticket ${e.ticket} (${safe(e.type ?? '?')})`
-          : [e.files !== undefined && `${e.files} files`, e.hunks !== undefined && `${e.hunks} hunks`, e.page > 1 && `page ${e.page}`, e.incomplete && style.yellow('incomplete'), e.gate && `gate ${e.gate}`, e.checkout && (e.checkout.startsWith('MISMATCH') ? style.yellow(e.checkout) : style.dim(e.checkout))].filter(Boolean).join(' · ')
+          : [e.files !== undefined && `${e.files} files`, e.hunks !== undefined && `${e.hunks} hunks`, e.page > 1 && `page ${e.page}`, e.incomplete && style.yellow('incomplete'), e.gate && `gate ${e.gate}`].filter(Boolean).join(' · ')
             + `\n${' '.repeat(29)}offered rubrics: ${list(e.rubricsOffered)}\n${' '.repeat(29)}offered repo skills: ${list(e.repoSkillsOffered)}`;
         break;
       case 'rubric': detail = `fetched via tool: ${style.green(list(e.fetched))}${e.missing?.length ? style.yellow(`  missing: ${e.missing.join(', ')}`) : ''}`; break;
-      case 'checkout': detail = `head ${e.head ?? '?'}${e.reused ? ' · reused worktree' : ' · new worktree'} · install ${e.install ?? '?'}`; break;
-      case 'checks': detail = `${style.dim(e.scope ?? '')}  ` + (e.changedFiles === 0 ? style.yellow('no changed files in range') : Object.entries(e.runners ?? {}).map(([n, s]) => `${n} ${s}`).join(' · ') || style.dim('no runners')); break;
-      case 'blast_radius': detail = `${style.dim(e.scope ?? '')}  ${e.symbols} symbol(s), ${e.callers} caller(s) outside the diff`; break;
       case 'pipeline': detail = `${e.status ?? '?'}${e.matchesHead === false ? style.yellow(' (older commit)') : ''}${e.failed?.length ? style.red(` · failed: ${e.failed.map(safe).join(', ')}`) : ''}${e.onChangedLines ? ` · ${e.onChangedLines} on changed lines` : ''}`; break;
-      case 'tests': detail = `${style.dim(e.scope ?? '')}  ` + (Object.entries(e.projects ?? {}).map(([p, s]) => `${safe(p)} ${s}`).join(' · ') || style.yellow('no tests ran')); break;
-      case 'verify': detail = `pipeline ${safe(e.pipeline ?? '?')} · install ${safe(e.install ?? '?')} · ${Object.entries(e.runs ?? {}).map(([p, how]) => how === 'run' ? style.green(`${p} run`) : style.yellow(`${p} skipped`)).join(', ')}`; break;
       case 'read_file': detail = safe(e.path) + (e.lines ? style.dim(` lines ${safe(e.lines)}`) : ''); break;
       case 'prepare_comments': detail = `draft ${e.draft?.slice(0, 8)} · ${e.items} item(s) ${Object.entries(e.severities ?? {}).map(([s, n]) => `${n} ${s}`).join(', ')} · ${e.coverage}\n${' '.repeat(29)}declared applied: ${e.declared?.length ? style.green(e.declared.map(safe).join(', ')) : style.yellow('none')}`
         + (e.approval ? `
-${' '.repeat(29)}approval: ${e.approval}` : '')
-        + (e.deterministic ? `\n${' '.repeat(29)}deterministic: ${Object.entries(e.deterministic).map(([pass, how]) => how === 'run' ? style.green(`${pass} run`) : style.yellow(`${pass} skipped`)).join(', ')}` : ''); break;
+${' '.repeat(29)}approval: ${e.approval}` : ''); break;
       case 'prepare': detail = `draft ${e.draft?.slice(0, 8)} · ${e.tasks} task(s) · ${e.totalHours} h${e.approval ? ` · approval ${e.approval}` : ''}`; break;
       case 'approve': detail = `draft ${e.draft?.slice(0, 8)} · ${e.selected ?? '?'} item(s) · approval ${e.approval ?? '?'}`; break;
       case 'revise': detail = `draft ${e.draft?.slice(0, 8)} · ${safe(e.item ?? '')} reworded`; break;
@@ -129,7 +123,6 @@ const HELP = `co-dev-review <command>
   doctor                     check credentials and connectivity, read-only
   approve [draft]            inspect and approve a draft in this terminal
   pending                    list drafts and their state
-  worktrees [remove <n|all>] list or safely remove review worktrees
   templates                  list the conversation templates
   template <name> [k=v ...]  print a template filled in, to paste into any assistant
   trace [n]                  what the last reviews actually did
@@ -169,23 +162,7 @@ Your own templates go in ${templateDirs()[1]} (same name overrides).`));
   if (command === 'template') {
     if (!arg) throw new Error('Usage: co-dev-review template <name> [key=value ...]');
     const values = Object.fromEntries(rest.slice(1).map(pair => { const i = pair.indexOf('='); return i > 0 ? [pair.slice(0, i), pair.slice(i + 1)] : [pair, '']; }));
-    console.log(renderTemplate(loadTemplates(), arg, values));
-    return;
-  }
-  if (command === 'worktrees') {
-    const config = loadConfig();
-    const all = await listWorktrees(config);
-    if (arg === 'remove') {
-      const which = rest[1];
-      if (!which) throw new Error('Usage: co-dev-review worktrees remove <number|all>');
-      const chosen = which === 'all' ? all : all.filter(w => w.key.endsWith(`:${which}`));
-      if (!chosen.length) throw new Error(`No review worktree for ${which}`);
-      for (const w of chosen) console.log(`removed ${safe(await removeWorktree(config, w.key))}`);
-      return;
-    }
-    if (!all.length) { console.log('No review worktrees.'); return; }
-    for (const w of all) console.log(`${safe(w.key)}  ${safe(w.path)}${w.exists ? '' : style.yellow(' (missing)')}  head ${String(w.head).slice(0, 8)}${w.linked?.length ? style.dim(`  ${w.linked.length} linked node_modules`) : ''}  ${style.grey(age(w.preparedAt))}`);
-    console.log(style.dim('\nRemove one with: co-dev-review worktrees remove <MR number>  (unlinks borrowed node_modules first)'));
+    console.log(renderTemplate(loadTemplates(), arg, { ...describeSetup(loadConfig()), ...values }));
     return;
   }
   if (command === 'link-skills') {

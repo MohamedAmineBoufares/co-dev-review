@@ -1,7 +1,7 @@
 ---
 title: Why is my pipeline red?
 description: Explain the failing CI stages of an MR/PR, find the cause in the code, and propose or apply the fix.
-arg target (required): MR/PR number, e.g. 306
+arg target (required): MR/PR number or URL, e.g. 306 (!306 GitLab, #306 GitHub)
 ---
 {{> _persona}}
 

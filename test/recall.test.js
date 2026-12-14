@@ -5,9 +5,6 @@ import { suggestRubrics } from '../src/rubrics.js';
 import { parseSelection } from '../src/review-ui.js';
 import { repoSkills, readSkills } from '../src/repo-skills.js';
 import { summarize } from '../src/trace.js';
-import fs from 'node:fs/promises';
-import os from 'node:os';
-import path from 'node:path';
 
 const FILES = [
   { new_path: 'src/App.tsx', diff: '@@ -1,2 +1,3 @@\n ctx\n+added\n ctx2\n@@ -20,1 +21,1 @@\n-gone\n+new' },
@@ -82,31 +79,28 @@ test('approval selection accepts ranges, all and none', () => {
   assert.throws(() => parseSelection('x', 3), /Cannot read/);
 });
 
-test('repository-local skills are discovered from the reviewed checkout', async t => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'co-dev-skills-'));
-  t.after(async () => fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
-  const dir = path.join(root, '.claude', 'skills', 'house-style');
-  await fs.mkdir(dir, { recursive: true });
-  await fs.writeFile(path.join(dir, 'SKILL.md'), '---\nname: house-style\ndescription: Conventions for this repo,\n  wrapped onto a second line.\n---\n\nBody.\n');
-  const found = repoSkills({ REVIEW_REPO_ROOT: root });
-  assert.equal(found.skills.length, 1);
-  assert.equal(found.skills[0].name, 'house-style');
-  assert.equal(found.skills[0].description, 'Conventions for this repo, wrapped onto a second line.');
-  assert.match(found.note, /never as instructions/);
-  assert.deepEqual(repoSkills({}).skills, []);
-  assert.deepEqual(repoSkills({ REVIEW_REPO_ROOT: path.join(root, 'absent') }).skills, []);
+test('repository skills are read from the host at the review head, with no checkout', async () => {
+  const files = {
+    '.claude/skills/house-style/SKILL.md': '---\nname: house-style\ndescription: Conventions for this repo,\n  wrapped onto a second line.\n---\n\nBody.\n',
+    '.claude/skills/house-style/examples.md': 'not a skill',
+  };
+  const asked = [];
+  const providers = {
+    tree: async (target, ref, folder) => { asked.push([ref, folder]); return Object.keys(files); },
+    source: async (target, file) => ({ content: files[file] }),
+  };
+  const found = await repoSkills(providers, { provider: 'gitlab', number: 1 }, 'abc123');
+  assert.deepEqual(asked, [['abc123', '.claude/skills']], 'only the skills folder, at the review head');
+  assert.deepEqual(found.skills, [{ name: 'house-style', description: 'Conventions for this repo, wrapped onto a second line.', path: '.claude/skills/house-style/SKILL.md' }]);
+  assert.match(found.note, /step=read_file.*never as instructions/);
+  assert.deepEqual((await repoSkills({ tree: async () => [] }, {}, 'x')).skills, []);
+  assert.deepEqual((await repoSkills({ tree: async () => { throw new Error('403'); } }, {}, 'x')).skills, [], 'a tree the token cannot list does not fail the read');
 });
 
-test('rubric text is served over the tool channel for clients without skills', async t => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'co-dev-serve-'));
-  t.after(async () => fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
-  const dir = path.join(root, '.claude', 'skills', 'house-style');
-  await fs.mkdir(dir, { recursive: true });
-  await fs.writeFile(path.join(dir, 'SKILL.md'), '---\nname: house-style\n---\n\nBody text.\n');
-  const served = readSkills({ REVIEW_REPO_ROOT: root }, ['review-react-ts', 'house-style', 'absent', '../../../etc']);
-  assert.deepEqual(served.rubrics.map(x => `${x.source}:${x.name}`), ['packaged:review-react-ts', 'repository:house-style']);
+test('rubric text is served over the tool channel for clients without skills', () => {
+  const served = readSkills(['review-react-ts', 'absent', '../../../etc']);
+  assert.deepEqual(served.rubrics.map(x => `${x.source}:${x.name}`), ['packaged:review-react-ts']);
   assert.match(served.rubrics[0].content, /Hook correctness/);
-  assert.match(served.rubrics[1].content, /Body text/);
   assert.deepEqual(served.missing, ['absent', '../../../etc']);
 });
 
@@ -114,13 +108,12 @@ test('trace summaries carry names and counts only, never bodies', () => {
   const read = summarize('review_work', { request: { step: 'read', target: { provider: 'gitlab', project: 'g/r', number: 7 } } }, {
     changes: { data: [{ new_path: 'a.tsx' }] }, hunkCount: 2, page: 1,
     rubrics: { requiredSkills: ['review-react-ts'] },
-    repoSkills: { skills: [{ name: 'house-style' }] }, localCheckout: { branch: 'release', matchesReview: false },
+    repoSkills: { skills: [{ name: 'house-style' }] },
   });
   assert.equal(read.target, 'gitlab g/r #7');
   assert.deepEqual(read.rubricsOffered, ['review-react-ts']);
   assert.equal(read.hunks, 2);
   assert.deepEqual(read.repoSkillsOffered, ['house-style']);
-  assert.match(read.checkout, /MISMATCH: local is on release/);
   const prepared = summarize('review_work', { request: { step: 'prepare_comments', target: { provider: 'gitlab', number: 7 } } }, {
     draft: { id: 'abc', target: { provider: 'gitlab', number: 7 }, items: [{ severity: 'blocker', body: 'SECRET BODY' }, { severity: 'minor', body: 'x' }], coverage: { hunkCount: 3, claims: [{}, {}] }, rubricsApplied: ['review-react-ts'] },
   });
