@@ -3,7 +3,7 @@ import { Providers } from './providers.js';
 import { ledger, resolveCoverage, anchorContext, changedPaths, findChangedLine, hunkAt } from './hunks.js';
 import { suggestRubrics } from './rubrics.js';
 import { makeTrackers, resolveTicket, snapshotChanged } from './trackers.js';
-import { compactDiscussions } from './compact.js';
+import { compactDiscussions, keepTiming } from './compact.js';
 import { hostOf } from './hosts/index.js';
 
 // Lines a comment can land on: added (RIGHT) and deleted (LEFT) ones, plus the unchanged lines shown in a hunk
@@ -148,6 +148,63 @@ export class Service {
     const parent = await this.trackers[ref.tracker].loadParent(ref);
     return this.store.create({ kind: 'tasks', tracker: ref.tracker, language, destination: this.trackers[ref.tracker].destination(parent), parent, items: items.map((x, i) => ({ ...x, id: `T${i + 1}` })) });
   }
+  // Corrected texts for a ticket's existing tasks, and the approval that lets track() move them while the work goes on.
+  async updateDraft({ ticketId, tracker, language, updates }) {
+    const config = this.providers.config ?? {};
+    const ref = resolveTicket(config, ticketId, tracker);
+    const api = this.trackers[ref.tracker];
+    const parent = await api.loadParent(ref);
+    const problems = [];
+    const items = [];
+    for (const { taskId, title, description, reason } of updates) {
+      try {
+        const task = await api.loadTask(parent, resolveTicket(config, taskId, ref.tracker));
+        if (items.some(x => x.taskId === task.id)) throw new Error(`${taskId} is listed twice`);
+        if ((title || description) && !reason) throw new Error(`${taskId}: say in reason what is wrong with the current text`);
+        items.push({ id: `T${items.length + 1}`, taskId: task.id, title: title ?? task.title, description: description && keepTiming(task.description, description), reason,
+          before: { title: task.title, description: task.description, state: task.state } });
+      } catch (error) { problems.push(error.message); }
+    }
+    failWith(problems);
+    return this.store.create({ kind: 'updates', tracker: ref.tracker, language, destination: api.destination(parent), parent, items });
+  }
+  loadDraftTask(draft, item) {
+    return this.tracker(draft).loadTask(draft.parent, resolveTicket(this.providers.config ?? {}, item.taskId, draft.tracker));
+  }
+  async applyUpdate(draft, item, task) {
+    if (item.title !== item.before.title || item.description !== undefined) await this.tracker(draft).updateTask(task, item);
+    return { id: task.id, url: task.web_url };
+  }
+  // Moves one approved task. Time is what passed since it was started, unless the caller knows better.
+  // One at a time: an assistant starting two tasks sends both calls at once, and they share one draft.
+  track(id, change) {
+    const run = () => this.trackOne(id, change);
+    return (this.tracking = (this.tracking ?? Promise.resolve()).then(run, run));
+  }
+  async trackOne(id, { itemId, status, spentHours, state }) {
+    if (spentHours !== undefined && status !== 'done') throw new Error('spentHours goes with status "done"');
+    return this.store.withLock(id, async () => {
+      const draft = await this.store.read(id);
+      const approval = await this.store.approved(draft);
+      const item = draft.items.find(x => x.id === itemId);
+      if (!item || !approval.selectedIds.includes(itemId)) throw new Error(`The user did not approve updates to ${itemId}`);
+      if (draft.destination !== this.destinationOf(draft)) throw new Error('Destination configuration changed. Create and approve a fresh draft.');
+      const journal = await this.store.journal(id);
+      const entry = journal[itemId];
+      if (entry?.state !== 'posted') throw new Error(`${itemId} is approved but not applied yet. Use step=publish first.`);
+      const now = Date.now();
+      const hours = status !== 'done' ? undefined : spentHours ?? (entry.startedAt && Math.max(0.01, Number(((now - Date.parse(entry.startedAt)) / 3600000).toFixed(2))));
+      // Saved first: the work has started even when the tracker refuses the state.
+      if (status === 'in-progress' && !entry.startedAt) {
+        entry.startedAt = new Date(now).toISOString();
+        await this.store.saveJournal(id, journal);
+      }
+      const result = await this.tracker(draft).setStatus(await this.loadDraftTask(draft, item), status, { hours, state });
+      entry.status = result.state;
+      await this.store.saveJournal(id, journal);
+      return { itemId, taskId: item.taskId, ...result, ...(status === 'done' && hours === undefined ? { note: 'No time logged: the task was never marked in-progress. Pass spentHours if the user gives it.' } : {}) };
+    });
+  }
   async publish(id) {
     return this.store.withLock(id, async () => {
       const draft = await this.store.read(id);
@@ -157,7 +214,11 @@ export class Service {
       for (const item of draft.items.filter(x => approval.selectedIds.includes(x.id))) {
         if (journal[item.id]?.state === 'posted') continue;
         if (journal[item.id]) throw new Error(`Item ${item.id} has an uncertain previous attempt. Inspect the provider and reconcile using the local CLI before retrying.`);
-        if (draft.kind === 'review') {
+        let task;
+        if (draft.kind === 'updates') {
+          task = await this.loadDraftTask(draft, item);
+          if (task.title !== item.before.title || task.description !== item.before.description) throw new Error(`Task ${item.taskId} was edited since the draft. Create and approve a fresh draft.`);
+        } else if (draft.kind === 'review') {
           const current = await this.providers.review(draft.target);
           if (current.head !== draft.snapshot.head || !['opened', 'open'].includes(current.state)) throw new Error('PR/MR changed or closed since draft creation. Create and approve a fresh draft.');
         } else {
@@ -168,7 +229,7 @@ export class Service {
         journal[item.id] = { state: 'attempting', at: new Date().toISOString() };
         await this.store.saveJournal(id, journal);
         try {
-          const result = draft.kind === 'review' ? await this.providers.postFinding(draft.target, draft.snapshot, item) : await this.tracker(draft).createTask(draft.parent, item);
+          const result = draft.kind === 'review' ? await this.providers.postFinding(draft.target, draft.snapshot, item) : task ? await this.applyUpdate(draft, item, task) : await this.tracker(draft).createTask(draft.parent, item);
           journal[item.id] = { state: 'posted', remoteId: result.id, url: result.web_url || result.html_url || result.url, at: new Date().toISOString(), ...(result.warning ? { warning: result.warning } : {}) };
           await this.store.saveJournal(id, journal);
         } catch (error) {

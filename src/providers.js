@@ -79,6 +79,14 @@ export class Providers {
     if (assignedTo) body.push({ op: 'add', path: '/fields/System.AssignedTo', value: assignedTo });
     return this.client('azure').request(`/${this.azureProject()}/_apis/wit/workitems/$Task`, { method: 'POST', contentType: 'application/json-patch+json', query: { 'api-version': '7.1' }, body });
   }
+  async taskStates(type) {
+    return (await this.client('azure').request(`/${this.azureProject()}/_apis/wit/workitemtypes/${e(type)}/states`, { query: { 'api-version': '7.1' } })).value ?? [];
+  }
+  // The rev test refuses the write when someone changed the work item since it was read.
+  async updateTicket(id, rev, fields) {
+    const body = [{ op: 'test', path: '/rev', value: rev }, ...Object.entries(fields).map(([key, value]) => ({ op: 'add', path: `/fields/${key}`, value }))];
+    return this.client('azure').request(`/${this.azureProject()}/_apis/wit/workitems/${id}`, { method: 'PATCH', contentType: 'application/json-patch+json', query: { 'api-version': '7.1' }, body });
+  }
   async sonar(kind, { project, pullRequest, branch, page = 1 }) {
     if (pullRequest && branch) throw new Error('Choose pullRequest or branch, not both');
     const key = project || required(this.config, 'SONAR_PROJECT_KEY');

@@ -23,6 +23,12 @@ export function htmlToText(html, limit = 20000) {
     .trim();
   return clip(text, limit);
 }
+// Rewriting a task must not touch its timing: the estimate line (and GitHub's "Part of #7") of the old text is kept as it was.
+const KEPT_LINES = [/\s*(?:<p[^>]*>\s*<(?:strong|b)>|\*{1,2})(?:Estimated effort|Charge estim(?:é|&eacute;)e)\s*:[^\n]*?(?:<\/p>|(?=\n|$))/i, /\s*Part of #\d+\s*$/];
+export function keepTiming(before, after) {
+  const old = String(before ?? '');
+  return KEPT_LINES.reduce((text, line) => text.replace(line, ''), after) + KEPT_LINES.map(line => line.exec(old)?.[0] ?? '').join('');
+}
 export const clip = (text, limit) => (typeof text === 'string' && text.length > limit ? `${text.slice(0, limit - 1)}…` : text);
 const compactObject = object => Object.fromEntries(Object.entries(object).filter(([, value]) => value !== undefined && value !== null && value !== '' && !(Array.isArray(value) && !value.length)));
 
@@ -179,7 +185,7 @@ export function draftSummary(draft) {
   return compactObject({
     id: draft.id, kind: draft.kind, language: draft.language, destination: draft.destination, target: draft.target,
     head: draft.snapshot?.head, parent: draft.parent?.id,
-    items: draft.items.map(item => compactObject({ id: item.id, severity: item.severity, confidence: item.confidence, path: item.path, line: item.line, lineCorrectedFrom: item.lineCorrectedFrom, unchangedLine: item.unchanged, nearExisting: item.nearExisting, replyTo: item.replyTo, resolve: item.resolve, title: item.title, estimatedHours: item.estimatedHours })),
+    items: draft.items.map(item => compactObject({ id: item.id, severity: item.severity, confidence: item.confidence, path: item.path, line: item.line, lineCorrectedFrom: item.lineCorrectedFrom, unchangedLine: item.unchanged, nearExisting: item.nearExisting, replyTo: item.replyTo, resolve: item.resolve, taskId: item.taskId, title: item.title, estimatedHours: item.estimatedHours })),
     coverage: draft.coverage && compactObject({ hunkCount: draft.coverage.hunkCount, claimCount: draft.coverage.claims?.length, ...draft.coverage.summary, claimedInBulk: draft.coverage.bulk || undefined }),
     rubricsApplied: draft.rubricsApplied, rubricsSkipped: draft.rubricsSkipped,
   });

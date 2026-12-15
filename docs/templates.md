@@ -204,6 +204,8 @@ Takes a ticket from its acceptance criteria to a PR description. It reads the cr
 - **prompt** mode: writes a self-contained prompt for another coding agent;
 - **start** mode: plans and writes a contract; a cheap coder subagent and a cheap tester subagent work from it in parallel, a third one runs lint, type check and tests, and the lead reviews everything as your reviewer would.
 
+If the ticket has child tasks, it treats them as hints. Once the plan is set it proposes corrections for the misleading ones, and after one approval it moves each task to in progress and done and logs the time, leaving estimates as they are ([details](tools.md#keeping-existing-tasks-up-to-date)).
+
 It ends with a detailed English PR description once you ask for no more changes. Nothing is committed or pushed without your say.
 
 | # | Argument | Required | What it does | If omitted |

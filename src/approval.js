@@ -12,19 +12,37 @@ const PAGE_TTL_MS = 30 * 60 * 1000;
 const FORM_TIMEOUT_MS = 15 * 60 * 1000;
 const DESCRIPTION_LIMIT = 1800;
 
+// What each kind of draft is called, and what publishing it does.
+const WORDS = {
+  review: { title: 'Review comments', act: 'Post', acting: 'posting', acted: 'posted', noun: 'comments' },
+  tasks: { title: 'Tasks', act: 'Create', acting: 'creating', acted: 'created', noun: 'tasks' },
+  updates: { title: 'Task updates', act: 'Apply', acting: 'applying', acted: 'applied', noun: 'task updates' },
+};
+const taskTitle = item => `${item.id} · ${item.before ? `${item.taskId} · ${item.title}` : `${item.title} · ${item.estimatedHours} h`}`;
+// What an update replaces, so the approver compares old and new instead of trusting the new text.
+export function updateNotes(item) {
+  if (!item.before) return [];
+  const { title, description, state } = item.before;
+  return [
+    `Now "${state}". Moves to in progress, then done, as the work goes on. The estimate is unchanged.`,
+    ...(item.reason ? [`Why: ${item.reason}`] : []),
+    ...(item.title !== title ? [`Old title: ${title}`] : []),
+    ...(item.description === undefined ? ['Description unchanged.'] : [`Old description: ${clip(htmlToText(description).replace(/\s+/g, ' '), 600) || '(empty)'}`]),
+  ];
+}
 export function itemTitle(item) {
-  if (!item.severity) return `${item.id} · ${item.title} · ${item.estimatedHours} h`;
+  if (!item.severity) return taskTitle(item);
   const where = item.replyTo ? `reply to ${item.thread?.author ?? 'a thread'}${item.resolve ? ', resolving it' : ''}` : item.path ? `${item.path}:${item.line}` : 'general comment';
   return `${item.id} · ${item.severity.toUpperCase()}${item.confidence ? ` (${item.confidence})` : ''} · ${where}`;
 }
 export function itemText(item) {
-  const body = item.body ?? htmlToText(item.description);
+  const body = item.body ?? [...updateNotes(item), htmlToText(item.description)].filter(Boolean).join('\n');
   const code = item.context?.snippet ? `\n\n${item.context.snippet.split('\n').slice(Math.max(0, item.context.markerIndex - 2), item.context.markerIndex + 3).join('\n')}` : '';
   return clip(body + code, DESCRIPTION_LIMIT);
 }
 const heading = draft => draft.kind === 'review'
   ? `${draft.snapshot?.title ?? 'Review'} · ${[draft.target.provider, draft.target.project, `#${draft.target.number}`].filter(Boolean).join(' ')} · head ${String(draft.snapshot?.head).slice(0, 8)}`
-  : `Tasks under ${{ azure: 'Azure DevOps', jira: 'Jira', github: 'GitHub' }[draft.tracker ?? 'azure']} ${draft.parent?.id}: ${draft.parent?.title ?? draft.parent?.fields?.['System.Title'] ?? ''}`;
+  : `${WORDS[draft.kind].title} under ${{ azure: 'Azure DevOps', jira: 'Jira', github: 'GitHub' }[draft.tracker ?? 'azure']} ${draft.parent?.id}: ${draft.parent?.title ?? draft.parent?.fields?.['System.Title'] ?? ''}`;
 
 // Markdown the assistant shows verbatim: one block per item with its code, so the user can choose in the chat.
 const ICON = { blocker: '🔴', major: '🟠', minor: '🔵', suggestion: '⚪', reply: '↩' };
@@ -35,8 +53,8 @@ export function renderPreview(draft, onlyIds) {
   const items = draft.items.filter(item => !onlyIds || onlyIds.includes(item.id));
   const blocks = items.map(item => {
     if (!item.severity) {
-      const description = itemText({ description: item.description }).split('\n').map(line => `> ${line}`).join('\n');
-      return `### ${item.id} · ${item.title} · ${item.estimatedHours} h\n${description}`;
+      const description = itemText({ description: item.description ?? '' }).split('\n').map(line => `> ${line}`).join('\n');
+      return [`### ${taskTitle(item)}`, ...updateNotes(item).map(note => `- ${note}`), ...(item.before && item.description === undefined ? [] : [...(item.before ? [''] : []), description])].join('\n');
     }
     const where = item.replyTo ? `reply to ${item.thread?.author ?? 'a thread'}${item.thread?.path ? ` on \`${item.thread.path}:${item.thread.line}\`` : ''}${item.resolve ? ' · resolves the thread' : ''}`
       : item.path ? `\`${item.path}:${item.line}\`${item.unchanged ? ' (unchanged line)' : ''}` : 'general comment';
@@ -49,13 +67,13 @@ export function renderPreview(draft, onlyIds) {
   });
   if (onlyIds) return blocks.join('\n\n');
   const counts = Object.entries(items.reduce((n, item) => ({ ...n, [item.severity ?? 'task']: (n[item.severity ?? 'task'] ?? 0) + 1 }), {})).map(([k, v]) => `${v} ${k}`).join(', ');
-  const verb = draft.kind === 'review' ? 'post' : 'create';
+  const words = WORDS[draft.kind];
   return [
-    `## ${draft.kind === 'review' ? 'Review comments' : 'Tasks'} to approve · draft \`${draft.id.slice(0, 8)}\``,
+    `## ${words.title} to approve · draft \`${draft.id.slice(0, 8)}\``,
     `${heading(draft)}  \n${draft.destination}  \n${items.length} item(s): ${counts}${draft.rubricsApplied ? `  \nRubrics applied: ${draft.rubricsApplied.join(', ') || 'none'}` : ''}${draft.rubricsSkipped?.length ? `  \n⚠ Skipped: ${draft.rubricsSkipped.map(x => `${x.name} (${x.reason})`).join('; ')}` : ''}${evidenceLine(draft)}`,
     ...blocks,
     '---',
-    `Reply **approve all**, **approve R1 R3**, **approve all except R2** or **cancel**. Add "later" to approve without ${verb === 'post' ? 'posting' : 'creating'} now. You can also ask to reword an item first.`.replace(/R(\d)/g, draft.kind === 'review' ? 'R$1' : 'T$1'),
+    `Reply **approve all**, **approve R1 R3**, **approve all except R2** or **cancel**. Add "later" to approve without ${words.acting} now. You can also ask to reword an item first.`.replace(/R(\d)/g, draft.kind === 'review' ? 'R$1' : 'T$1'),
   ].join('\n\n');
 }
 
@@ -80,11 +98,11 @@ export async function approveInChat(mcp, service, draft) {
   for (const item of draft.items) properties[item.id] = { type: 'boolean', title: clip(itemTitle(item), 200), description: itemText(item), default: true };
   properties.then = {
     type: 'string', title: 'Then', enum: ['publish', 'approve'], default: 'publish',
-    enumNames: [draft.kind === 'review' ? 'Post the ticked comments now' : 'Create the ticked tasks now', 'Approve only, publish later'],
+    enumNames: [`${WORDS[draft.kind].act} the ticked ${WORDS[draft.kind].noun} now`, 'Approve only, publish later'],
   };
   const result = await mcp.server.elicitInput({
     mode: 'form',
-    message: `${heading(draft)}\n${draft.destination}\nTicked items are ${draft.kind === 'review' ? 'posted' : 'created'} exactly as written; unticked ones are dropped. To reword one, cancel and ask the assistant.`,
+    message: `${heading(draft)}\n${draft.destination}\nTicked items are ${WORDS[draft.kind].acted} exactly as written; unticked ones are dropped. To reword one, cancel and ask the assistant.`,
     requestedSchema: { type: 'object', properties },
   }, { timeout: FORM_TIMEOUT_MS }); // the SDK's 60 s default is shorter than reading a dozen comments
   if (result.action !== 'accept') return { via: 'in-chat', status: result.action === 'decline' ? 'declined' : 'cancelled', note: 'The user did not approve. The draft is kept; nothing was posted.' };
@@ -111,17 +129,18 @@ function renderPage(draft, journal) {
   const items = draft.items.map(item => {
     const posted = journal[item.id]?.state === 'posted';
     const field = item.body !== undefined ? 'body' : 'description';
-    const text = item.body ?? item.description;
+    const text = item.body ?? item.description ?? '';
+    const notes = updateNotes(item).map(note => `<p>${escapeHtml(note)}</p>`).join('');
     const code = item.context?.snippet ? `<pre class="code">${item.context.snippet.split('\n').map((line, i) => `<span class="${i === item.context.markerIndex ? 'mark ' : ''}${line.startsWith('+') ? 'add' : line.startsWith('-') ? 'del' : ''}">${escapeHtml(line) || ' '}</span>`).join('\n')}</pre>` : '';
     return `<article class="item ${escapeHtml(item.severity ?? 'task')}">
       <label class="head"><input type="checkbox" name="pick" value="${escapeHtml(item.id)}" ${posted ? 'disabled' : 'checked'}>
-        <span class="badge">${escapeHtml(item.severity ?? `${item.estimatedHours} h`)}</span>${item.confidence ? `<span class="conf">${escapeHtml(item.confidence)}</span>` : ''}
+        <span class="badge">${escapeHtml(item.severity ?? (item.before ? item.taskId : `${item.estimatedHours} h`))}</span>${item.confidence ? `<span class="conf">${escapeHtml(item.confidence)}</span>` : ''}
         <span class="where">${escapeHtml(item.id)} · ${escapeHtml(item.path ? `${item.path}:${item.line}` : item.title ?? 'general comment')}</span>${posted ? '<span class="done">already posted</span>' : ''}</label>
-      ${code}
+      ${code}${notes}
       <textarea data-id="${escapeHtml(item.id)}" data-field="${field}" rows="${Math.min(14, String(text).split('\n').length + 2)}" ${posted ? 'disabled' : ''}>${escapeHtml(text)}</textarea>
     </article>`;
   }).join('\n');
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Approve ${draft.kind === 'review' ? 'review comments' : 'tasks'}</title>
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Approve ${WORDS[draft.kind].title.toLowerCase()}</title>
 <style>
 :root{--bg:#fbfbfa;--fg:#1d1d1b;--muted:#6b6b66;--line:#e2e1dc;--card:#fff;--add:#e8f5ec;--del:#fbecec;--accent:#2457c5;--blocker:#b42318;--major:#b54708;--minor:#2457c5;--suggestion:#6b6b66}
 @media (prefers-color-scheme:dark){:root{--bg:#161615;--fg:#ecebe6;--muted:#a3a29b;--line:#33322f;--card:#1f1f1d;--add:#16301f;--del:#3a1c1c;--accent:#7aa2ff}}
@@ -139,11 +158,11 @@ textarea{width:100%;margin-top:8px;padding:8px;border:1px solid var(--line);bord
 button{font:inherit;padding:8px 16px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--fg);cursor:pointer}button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
 #result{max-width:980px;margin:0 auto 12px;padding:0 16px;font-weight:600}
 </style></head><body><main>
-<h1>${escapeHtml(draft.kind === 'review' ? 'Approve review comments' : 'Approve tasks')}</h1>
+<h1>${escapeHtml(`Approve ${WORDS[draft.kind].title.toLowerCase()}`)}</h1>
 <p class="sub">${escapeHtml(heading(draft))}<br>${escapeHtml(draft.destination)}</p>
 ${items}
 </main><div id="result"></div><div class="bar">
-<button class="primary" data-then="publish">${draft.kind === 'review' ? 'Post selected' : 'Create selected'}</button>
+<button class="primary" data-then="publish">${WORDS[draft.kind].act} selected</button>
 <button data-then="approve">Approve only</button><button data-then="cancel">Cancel</button></div>
 <script>
 const bar=document.querySelector('.bar'),out=document.getElementById('result');

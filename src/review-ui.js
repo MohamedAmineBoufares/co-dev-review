@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { localDir, loadConfig } from './config.js';
+import { updateNotes } from './approval.js';
 
 // Strip terminal control characters from all untrusted review/ticket content before styling it.
 export const safe = value => String(value).replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, '');
@@ -51,7 +52,8 @@ export function renderItem(item, position) {
     const assignee = item.assignedTo || process.env.AZURE_DEVOPS_ASSIGNEE || loadConfig().AZURE_DEVOPS_ASSIGNEE;
     lines.push(style.dim(`   estimate: ${item.estimatedHours} h → Original Estimate / Remaining Work`), assignee ? style.dim(`   assigned to: ${safe(assignee)}`) : style.yellow('   assigned to: nobody (set AZURE_DEVOPS_ASSIGNEE or give the task an assignedTo)'));
   }
-  lines.push(indent(item.body ?? item.description));
+  lines.push(...updateNotes(item).map(note => style.dim(indent(note))));
+  if ((item.body ?? item.description) !== undefined) lines.push(indent(item.body ?? item.description));
   return lines.join('\n');
 }
 
@@ -67,7 +69,7 @@ export function renderHeader(draft) {
     ? (draft.rubricsApplied.length ? style.grey(`  rubrics applied: ${draft.rubricsApplied.map(safe).join(', ')}`) : style.yellow('  rubrics applied: none declared'))
     : '';
   return [
-    `${style.bold(draft.kind === 'review' ? 'Review comments' : 'Tasks')} ${style.dim(draft.id.slice(0, 8))}  ${safe(where)}`,
+    `${style.bold({ review: 'Review comments', updates: 'Task updates' }[draft.kind] ?? 'Tasks')} ${style.dim(draft.id.slice(0, 8))}  ${safe(where)}`,
     title ? style.dim(`  ${safe(title)}`) : '',
     style.grey(`  ${facts.join(' · ')}`),
     applied,

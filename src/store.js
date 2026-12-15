@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { localDir } from './config.js';
+import { keepTiming } from './compact.js';
 
 export const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 export class Store {
@@ -81,6 +82,7 @@ export class Store {
       const draft = await this.read(id);
       const item = draft.items.find(x => x.id === itemId);
       if (!item) throw new Error('Unknown item');
+      if (item.before && patch.description !== undefined) patch = { ...patch, description: keepTiming(item.before.description, patch.description) };
       Object.assign(item, patch);
       await fs.writeFile(this.file(id), JSON.stringify(draft, null, 2), { mode: 0o600 });
       return draft;

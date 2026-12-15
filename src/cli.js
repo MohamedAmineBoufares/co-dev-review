@@ -94,7 +94,7 @@ async function approve(store, reference) {
         if (!item) { console.log(style.red(`There is no item ${position}.`)); continue; }
         try {
           const field = item.body === undefined ? 'description' : 'body';
-          draft = await store.updateItem(id, item.id, { [field]: await editInEditor(item[field]) });
+          draft = await store.updateItem(id, item.id, { [field]: await editInEditor(item[field] ?? '') });
           console.log('\n' + renderItem(draft.items[position - 1], position) + '\n' + style.dim('Edited. Any earlier approval of this draft is now void.') + '\n');
         } catch (error) { console.log(style.red(error.message)); }
         continue;

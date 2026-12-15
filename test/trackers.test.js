@@ -7,6 +7,7 @@ import { Providers } from '../src/providers.js';
 import { Store } from '../src/store.js';
 import { Service } from '../src/service.js';
 import { makeTrackers, resolveTicket } from '../src/trackers.js';
+import { renderPreview } from '../src/approval.js';
 
 const config = { JIRA_URL: 'https://acme.atlassian.net', JIRA_EMAIL: 'me@acme.io', JIRA_TOKEN: 'jt', GITHUB_TOKEN: 'gh', GITHUB_REPO: 'acme/app', AZURE_DEVOPS_TOKEN: 'pat', AZURE_DEVOPS_ORG_URL: 'https://dev.azure.com/org', AZURE_DEVOPS_PROJECT: 'P' };
 
@@ -177,4 +178,127 @@ test('a Jira task draft publishes only while the parent is unchanged', async t =
   await store.approve(second.id, ['T1']);
   summary = 'Export v2';
   await assert.rejects(service.publish(second.id), /Parent ticket changed/);
+});
+
+// --- Updating existing tasks ---------------------------------------------------------------------
+
+async function updatesService(t, mocked) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'co-dev-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const store = new Store(root);
+  return { store, service: new Service(config, { providers: mocked.providers, store }) };
+}
+const backdate = async (store, id, itemId, hours) => {
+  const journal = await store.journal(id);
+  journal[itemId].startedAt = new Date(Date.now() - hours * 3600000).toISOString();
+  await store.saveJournal(id, journal);
+};
+
+test('Azure: a wrong task is corrected with its estimate kept, then moved to in progress and done with the time spent', async t => {
+  const oldText = '<p>Export to PDF</p><p><strong>Estimated effort:</strong> 8 hours</p>';
+  const task = { id: 43, rev: 3, relations: [{ rel: 'System.LinkTypes.Hierarchy-Reverse', url: 'https://dev.azure.com/org/_apis/wit/workItems/42' }],
+    fields: { 'System.WorkItemType': 'Task', 'System.Title': 'PDF export', 'System.Description': oldText, 'System.State': 'To Do', 'Microsoft.VSTS.Scheduling.OriginalEstimate': 8, 'Microsoft.VSTS.Scheduling.CompletedWork': 1 } };
+  let refuseRemaining = true;
+  const mocked = mock({
+    'GET /org/P/_apis/wit/workitems/42': () => ({ id: 42, rev: 1, fields: { 'System.WorkItemType': 'User Story', 'System.Title': 'CSV export' } }),
+    'GET /org/P/_apis/wit/workitems/43': () => task,
+    'GET /org/P/_apis/wit/workitems/99': () => ({ id: 99, rev: 1, fields: { 'System.WorkItemType': 'Task', 'System.Title': 'Other' }, relations: [] }),
+    'GET /org/P/_apis/wit/workitemtypes/Task/states': () => ({ value: [{ name: 'To Do', category: 'Proposed' }, { name: 'In Progress', category: 'InProgress' }, { name: 'Done', category: 'Completed' }, { name: 'Removed', category: 'Removed' }] }),
+    'PATCH /org/P/_apis/wit/workitems/43': ({ body }) => {
+      if (refuseRemaining && body.some(op => op.path.endsWith('RemainingWork'))) return [400, {}];
+      for (const op of body.slice(1)) task.fields[op.path.slice('/fields/'.length)] = op.value;
+      task.rev++;
+      return task;
+    },
+  });
+  const { store, service } = await updatesService(t, mocked);
+  const update = { taskId: '43', title: 'CSV export endpoint', description: '<p>Export to CSV</p>', reason: 'The ticket asks for CSV' };
+  await assert.rejects(service.updateDraft({ ticketId: '42', updates: [{ taskId: '99' }] }), /99 is not a child of 42/);
+  await assert.rejects(service.updateDraft({ ticketId: '42', updates: [{ ...update, reason: undefined }] }), /say in reason/);
+
+  const draft = await service.updateDraft({ ticketId: '42', language: 'en', updates: [update] });
+  const preview = renderPreview(draft);
+  assert.match(preview, /T1 · 43 · CSV export endpoint/);
+  assert.match(preview, /Old title: PDF export/);
+  assert.match(preview, /Old description: Export to PDF/);
+  assert.doesNotMatch(preview, /undefined/);
+
+  await assert.rejects(service.track(draft.id, { itemId: 'T1', status: 'in-progress' }), /Not approved/);
+  await store.approve(draft.id, ['T1']);
+  await assert.rejects(service.track(draft.id, { itemId: 'T1', status: 'in-progress' }), /not applied yet/);
+  await service.publish(draft.id);
+  assert.equal(task.fields['System.Title'], 'CSV export endpoint');
+  assert.equal(task.fields['System.Description'], '<p>Export to CSV</p><p><strong>Estimated effort:</strong> 8 hours</p>', 'the estimate line survives the rewrite');
+
+  assert.equal((await service.track(draft.id, { itemId: 'T1', status: 'in-progress' })).state, 'In Progress');
+  await backdate(store, draft.id, 'T1', 2);
+  const done = await service.track(draft.id, { itemId: 'T1', status: 'done' });
+  assert.equal(done.hoursLogged, 2);
+  assert.equal(task.fields['System.State'], 'Done');
+  assert.equal(task.fields['Microsoft.VSTS.Scheduling.CompletedWork'], 3, 'added to the hours already there, even when the process refuses Remaining Work');
+  assert.equal(task.fields['Microsoft.VSTS.Scheduling.OriginalEstimate'], 8, 'the estimate never changes');
+  const writes = mocked.calls.filter(c => c.method === 'PATCH').length;
+  assert.equal((await service.track(draft.id, { itemId: 'T1', status: 'done' })).changed, false);
+  assert.equal((await service.track(draft.id, { itemId: 'T1', status: 'in-progress' })).changed, false, 'a finished task is not reopened');
+  assert.equal(mocked.calls.filter(c => c.method === 'PATCH').length, writes, 'so time is never logged twice');
+});
+
+test('Jira: transitions are picked by category, time goes to the worklog, and tasks nobody approved stay put', async t => {
+  const statuses = { todo: { name: 'To Do', statusCategory: { key: 'new' } }, doing: { name: 'In Progress', statusCategory: { key: 'indeterminate' } }, done: { name: 'Done', statusCategory: { key: 'done' } } };
+  const issues = { 'PROJ-2': { summary: 'API', description: 'old', status: statuses.todo, parent: { key: 'PROJ-1' } }, 'PROJ-3': { summary: 'UI', status: statuses.todo, parent: { key: 'PROJ-1' } } };
+  let worklogStatus = 201;
+  const transitions = [{ id: '1', to: { name: 'Cancelled', statusCategory: { key: 'done' } } }, { id: '2', to: { name: 'In Review', statusCategory: { key: 'indeterminate' } } }, { id: '3', to: statuses.doing }, { id: '4', to: statuses.done }];
+  const routes = { 'GET /rest/api/2/issue/PROJ-1': () => ({ key: 'PROJ-1', fields: { summary: 'Export', issuetype: { name: 'Story' }, project: { key: 'PROJ' }, status: { name: 'To Do' } } }) };
+  for (const [key, fields] of Object.entries(issues)) Object.assign(routes, {
+    [`GET /rest/api/2/issue/${key}`]: () => ({ key, fields }),
+    [`PUT /rest/api/2/issue/${key}`]: ({ body }) => Object.assign(fields, body.fields),
+    [`GET /rest/api/2/issue/${key}/transitions`]: () => ({ transitions }),
+    [`POST /rest/api/2/issue/${key}/transitions`]: ({ body }) => { fields.status = transitions.find(x => x.id === body.transition.id).to; return {}; },
+    [`POST /rest/api/2/issue/${key}/worklog`]: () => [worklogStatus, {}],
+  });
+  const mocked = mock(routes);
+  const { store, service } = await updatesService(t, mocked);
+  const draft = await service.updateDraft({ ticketId: 'PROJ-1', language: 'en', updates: [{ taskId: 'PROJ-2' }, { taskId: 'PROJ-3', title: 'Export button', reason: 'Too vague' }] });
+  await store.approve(draft.id, ['T1']);
+  await service.publish(draft.id);
+  assert.equal(mocked.calls.some(c => c.method === 'PUT'), false, 'a task with a correct text is tracked, not rewritten');
+  await assert.rejects(service.track(draft.id, { itemId: 'T2', status: 'in-progress' }), /did not approve updates to T2/);
+
+  assert.equal((await service.track(draft.id, { itemId: 'T1', status: 'in-progress' })).state, 'In Progress');
+  assert.equal((await service.track(draft.id, { itemId: 'T1', status: 'done', spentHours: 1.5 })).state, 'Done', 'not Cancelled');
+  const worklog = mocked.calls.find(c => c.path.endsWith('/worklog'));
+  assert.deepEqual([worklog.body, worklog.query], [{ timeSpentSeconds: 5400 }, { adjustEstimate: 'new', newEstimate: '0m' }]);
+
+  const second = await service.updateDraft({ ticketId: 'PROJ-1', language: 'en', updates: [{ taskId: 'PROJ-3', description: 'new', reason: 'Empty' }] });
+  await store.approve(second.id, ['T1']);
+  issues['PROJ-3'].summary = 'Edited by a colleague';
+  await assert.rejects(service.publish(second.id), /was edited since the draft/);
+  issues['PROJ-3'].summary = 'UI';
+  await service.publish(second.id);
+  worklogStatus = 403;
+  const refused = await service.track(second.id, { itemId: 'T1', status: 'done', spentHours: 1 });
+  assert.equal(refused.state, 'Done');
+  assert.match(refused.warning, /time was not logged/);
+
+  issues['PROJ-3'].status = statuses.todo;
+  transitions.splice(0, 4, { id: '5', to: { name: 'Review', statusCategory: { key: 'indeterminate' } } }, { id: '6', to: { name: 'Analysis', statusCategory: { key: 'indeterminate' } } });
+  await assert.rejects(service.track(second.id, { itemId: 'T1', status: 'in-progress' }), /Choose the "in-progress" state with state: Review, Analysis/);
+  assert.equal((await service.track(second.id, { itemId: 'T1', status: 'in-progress', state: 'analysis' })).state, 'Analysis');
+});
+
+test('GitHub: a sub-issue keeps its estimate and parent lines, and is closed when done', async t => {
+  const issue = { number: 8, title: 'Fix', state: 'open', body: 'Old\n\n**Estimated effort:** 2 hours\n\nPart of #7', repository_url: 'https://api.github.com/repos/acme/app' };
+  const mocked = mock({
+    'GET /repos/acme/app/issues/7': () => ({ id: 700, number: 7, title: 'Bug', state: 'open' }),
+    'GET /repos/acme/app/issues/7/sub_issues': () => [200, [issue]],
+    'PATCH /repos/acme/app/issues/8': ({ body }) => Object.assign(issue, body),
+  });
+  const { store, service } = await updatesService(t, mocked);
+  const draft = await service.updateDraft({ ticketId: '#7', language: 'en', updates: [{ taskId: '8', description: 'New, about 5 things\n\n**Estimated effort:** 9 hours', reason: 'Unrelated' }] });
+  await store.approve(draft.id, ['T1']);
+  await service.publish(draft.id);
+  assert.equal(issue.body, 'New, about 5 things\n\n**Estimated effort:** 2 hours\n\nPart of #7');
+  assert.match((await service.track(draft.id, { itemId: 'T1', status: 'in-progress' })).warning, /no in-progress state/);
+  const [done, again] = await Promise.all([1, 2].map(() => service.track(draft.id, { itemId: 'T1', status: 'done' })));
+  assert.deepEqual([done.state, done.changed, again.changed], ['closed', true, false], 'parallel calls wait for each other');
 });

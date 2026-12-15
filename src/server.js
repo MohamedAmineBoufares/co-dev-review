@@ -149,7 +149,7 @@ async function draftStep(kind, step, reference, approval, extra = {}) {
   // The 8-character prefix shown in previews and commands is accepted wherever the full id is.
   const draftId = await service.store.resolve(reference);
   const draft = await service.store.read(draftId);
-  if (draft.kind !== kind) throw new Error('This draft belongs to a different workflow.');
+  if (!kind.includes(draft.kind)) throw new Error('This draft belongs to a different workflow.');
   if (step === 'publish') return service.publish(draftId);
   if (step === 'request_approval') return { draftId, approval: await requestApproval(draft, approval) };
   if (step === 'approve') {
@@ -197,7 +197,7 @@ workflowTool('review_work', `Review ${setup.reviews}, through the host's API onl
   if (r.step === 'batch') return reviewBatch(service, r.targets ?? await openReviews());
   if (r.step === 'prepare_comments') { const draft = await service.reviewDraft(r); return preview(draft, await requestApproval(draft, r.approval)); }
   if (r.step === 'prepare_replies') { const draft = await service.replyDraft(r); return preview(draft, await requestApproval(draft, r.approval)); }
-  return draftStep('review', r.step, r.draftId, r.approval, r);
+  return draftStep(['review'], r.step, r.draftId, r.approval, r);
 });
 
 // The open MRs/PRs of the configured project, for a bulk review that names none.
@@ -241,10 +241,16 @@ const plannedTask = z.object({
   estimatedHours: z.coerce.number().positive().max(100000).describe('Required effort estimate in hours, not a promised completion date. Azure: Original Estimate and Remaining Work; Jira: Original Estimate; GitHub: written in the body.'),
   assignedTo: z.string().trim().min(1).max(256).optional().describe('Azure: email or unique name; Jira: display name, email or accountId; GitHub: login. Defaults to AZURE_DEVOPS_ASSIGNEE, JIRA_ASSIGNEE (else the Jira token owner) or GITHUB_ASSIGNEE'),
 });
+const taskUpdate = z.object({
+  taskId: z.coerce.string().trim().min(1).max(100).describe('A child of the ticket, from ticket.children of step=read'),
+  title: z.string().trim().min(1).max(255).optional().describe('New title, only when the current one is wrong'),
+  description: text().optional().describe("Whole new description in the tracker's format, only when the current one is unrelated or misleading. Never mention hours: the estimate is kept as it is"),
+  reason: z.string().trim().min(1).max(500).optional().describe('Required with a new title or description: what is wrong today, with the evidence; shown to the user'),
+}).strict();
 const ticketRef = z.preprocess(value => (typeof value === 'number' ? String(value) : value), z.string().trim().regex(/^(?:[A-Za-z][A-Za-z0-9_]+-\d+|(?:[\w.-]+\/[\w.-]+)?#\d+|\d+)$/, 'Ticket ids look like 42 (Azure), PROJ-123 (Jira) or owner/repo#45 (GitHub)'))
   .describe(`Ticket id: ${setup.ticketIds}`);
 const trackerChoice = z.enum(trackerNames).optional().describe(`Ticket tracker; inferred from the id, else ${defaultTracker(config)} (TICKET_TRACKER)`);
-workflowTool('plan_ticket_tasks', `Tickets here: ${setup.ticketIds}. Turn a ticket into clear implementation and testing tasks with estimated hours, created under it after approval (Azure child Tasks, Jira sub-tasks, GitHub sub-issues). Use step=search to find tickets: WIQL or a saved query id for Azure, JQL or a filter id for Jira, a search query for GitHub. step=read returns the ticket, its children and discussion. step=prepare saves the plan for approval. step=batch sizes several tickets for a bulk decomposition.`, [
+workflowTool('plan_ticket_tasks', `Tickets here: ${setup.ticketIds}. Turn a ticket into clear implementation and testing tasks with estimated hours, created under it after approval (Azure child Tasks, Jira sub-tasks, GitHub sub-issues). Use step=search to find tickets: WIQL or a saved query id for Azure, JQL or a filter id for Jira, a search query for GitHub. step=read returns the ticket, its children and discussion. step=prepare saves the plan for approval. While working on a ticket, step=prepare_updates corrects the texts of its existing tasks and step=track moves them to in progress and done with the time spent. step=batch sizes several tickets for a bulk decomposition.`, [
   z.object({
     step: z.literal('search'), tracker: trackerChoice,
     query: z.string().trim().min(1).max(4000).optional().describe('Azure: WIQL (supports @project, @Me). Jira: JQL, e.g. "assignee = currentUser() AND statusCategory != Done". GitHub: issue search, e.g. "is:open assignee:@me label:bug" (repo:GITHUB_REPO is added when no repo/org is named)'),
@@ -254,6 +260,11 @@ workflowTool('plan_ticket_tasks', `Tickets here: ${setup.ticketIds}. Turn a tick
   z.object({ step: z.literal('read'), ticketId: ticketRef, tracker: trackerChoice, continuationToken: z.string().optional(), full: z.boolean().default(false).describe('Every raw field instead of the reviewer-relevant ones') }),
   z.object({ step: z.literal('batch'), ticketIds: z.array(z.coerce.string().trim().min(1).max(100)).min(1).max(20).describe('Several ticket ids to size for a bulk decomposition, e.g. ["42", "43"] or ["PROJ-1", "PROJ-2"]'), tracker: trackerChoice }),
   z.object({ step: z.literal('prepare'), ticketId: ticketRef, tracker: trackerChoice, language, tasks: z.array(plannedTask).min(1).max(50), approval: approvalChoice }),
+  z.object({ step: z.literal('prepare_updates'), ticketId: ticketRef, tracker: trackerChoice, language, approval: approvalChoice,
+    updates: z.array(taskUpdate).min(1).max(50).describe("The ticket's existing child tasks you will work on. One approval covers the corrected texts and every later step=track of these tasks") }),
+  z.object({ step: z.literal('track'), draftId: id(), itemId: itemId(), status: z.enum(['in-progress', 'done']).describe('in-progress when work on the task starts; done only when its work is finished and verified'),
+    spentHours: z.coerce.number().positive().max(1000).optional().describe('With done: hours really spent, only when the user gives them or the work was paused. Default: the time since in-progress'),
+    state: z.string().trim().min(1).max(100).optional().describe("The tracker's own state name, only when an error asks you to choose one") }),
   ...savedSteps,
 ], async r => {
   if (r.step === 'search') {
@@ -275,7 +286,12 @@ workflowTool('plan_ticket_tasks', `Tickets here: ${setup.ticketIds}. Turn a tick
     return { ...await preview(draft, await requestApproval(draft, r.approval)), totalEstimatedHours: Number(r.tasks.reduce((sum, task) => sum + task.estimatedHours, 0).toFixed(2)),
       note: `Tasks will be created in ${name} under ${draft.parent.id}. Estimates are effort hours, not dates, and are also written in each description. Assignees default to the tracker's configured assignee when a task names none.` };
   }
-  return draftStep('tasks', r.step, r.draftId, r.approval, r);
+  if (r.step === 'prepare_updates') {
+    const draft = await service.updateDraft(r);
+    return { ...await preview(draft, await requestApproval(draft, r.approval)), next: 'Once approved and published, call step=track with the draftId and itemId: status=in-progress when you start a task, status=done when its work is verified.' };
+  }
+  if (r.step === 'track') return service.track(await service.store.resolve(r.draftId), r);
+  return draftStep(['tasks', 'updates'], r.step, r.draftId, r.approval, r);
 });
 
 tool('review_sonar', 'Inspect a PR/MR and its Sonar quality gate, coverage, duplication, issues and hotspots together. The assistant explains failures and, when asked, fixes code using its local editing/testing tools. Supply ruleKey for remediation details or filePath (and lines) for source context. Use review_work read for the diff. This tool reads evidence; a new Sonar analysis is needed to confirm a fix.', {

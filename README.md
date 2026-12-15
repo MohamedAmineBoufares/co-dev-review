@@ -104,6 +104,8 @@ Talk to your assistant normally:
 
 > Split ticket 456 into implementation and test tasks with hour estimates.
 
+> Implement ticket 456. Correct its tasks where they are wrong, and move them to in progress and done as you go.
+
 > List my open Azure tickets in the current iteration.
 
 > Check Sonar for MR 123 and fix the issues in my checkout.

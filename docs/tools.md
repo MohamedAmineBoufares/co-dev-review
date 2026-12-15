@@ -94,11 +94,28 @@ Turns a ticket into estimated child tasks, in Azure DevOps (child Tasks), Jira (
 | `read` | `ticketId`, `continuationToken?`, `full?` | Reviewer-relevant fields with HTML converted to text (description, acceptance criteria, repro steps), parent, children, related items, linked pull requests and attachments, `designLinks` (Figma URLs found in the ticket and its comments), and the discussion. `full: true` returns the raw work item |
 | `batch` | `ticketIds` (≤ 20), `tracker?` | Sizes several tickets for a bulk decomposition: description length, number of acceptance criteria, existing children, `effort`, model tier and `read` arguments, plus one `brief` for the subagents |
 | `prepare` | `ticketId`, `language`, `tasks`, `approval?` | The saved draft, the total hours and the approval outcome |
+| `prepare_updates` | `ticketId`, `language`, `updates`, `approval?` | A draft that corrects the title or description of the ticket's existing child tasks. Each update has a `taskId`, and optionally a `title`, a `description` and the `reason` for the change; a `taskId` alone is only tracked |
+| `track` | `draftId`, `itemId`, `status` (`in-progress` or `done`), `spentHours?`, `state?` | Moves one approved task and, when done, logs the time since it was started |
 | `request_approval`, `approve`, `revise`, `view_draft`, `publish` | `draftId`… | As for reviews; task ids are `T1`, `T2`… |
 
 Each task has a `title`, a `description` in Azure HTML (scope, completion criteria, dependencies, estimate assumptions), `estimatedHours` and an optional `assignedTo`, which defaults to `AZURE_DEVOPS_ASSIGNEE`.
 
 Tasks inherit the parent's area and iteration, link to it as children, and get Original Estimate and Remaining Work set. Estimates are effort, not deadlines. WIQL supports `@project` and `@Me`.
+
+### Keeping existing tasks up to date
+
+While a ticket is being implemented, `prepare_updates` and `track` keep its child tasks accurate. The tasks are not the spec: the assistant plans from the acceptance criteria and the code, then corrects the tasks that say something else. One approval covers the corrected texts and the later status changes of the tasks you ticked, for 24 hours.
+
+| Tracker | In progress, done | Time when done |
+| --- | --- | --- |
+| Azure DevOps | The project's own state in the In Progress or Completed category | Added to Completed Work; Remaining Work set to 0 (or left to the process when it refuses) |
+| Jira | The workflow's own transition to that status category | A worklog on the sub-task; remaining estimate set to 0 |
+| GitHub | Done closes the issue; there is no in-progress state | Not supported |
+
+- The original estimate never changes, including the estimate line in a rewritten description.
+- Time is the clock time between `in-progress` and `done`, breaks included; `spentHours` replaces it.
+- A task that is already done is never reopened and never gets its time logged twice.
+- When several states fit, the error lists them and `state` picks one.
 
 ## `review_sonar`
 
@@ -108,7 +125,7 @@ The tool only reads. Fixes are made with the assistant's own editing tools, and 
 
 ## Output size
 
-Every response is compact JSON, and each tool returns what a reviewer or planner uses rather than the providers' raw payloads: no avatars, links, hashes or styling markup. Repeated context (rubrics, repository skills) comes once, on page 1, and rubrics are named rather than described: the skills hold the detail. The server instructions are under 3,000 characters, short enough that no client cuts them, with the approval rules first. Where more detail can matter, an explicit option returns it: `lines`, `full: true` and `view_draft`.
+Every response is compact JSON, and each tool returns what a reviewer or planner uses rather than the providers' raw payloads: no avatars, links, hashes or styling markup. Repeated context (rubrics, repository skills) comes once, on page 1, and rubrics are named rather than described: the skills hold the detail. The server instructions are about 3,000 characters, short enough that no client cuts them, with the approval rules first. Where more detail can matter, an explicit option returns it: `lines`, `full: true` and `view_draft`.
 
 ## Prompt
 

@@ -112,7 +112,7 @@ Bitbucket returns the whole diff as one text: `splitUnifiedDiff` from `src/hunks
 Trackers are smaller and live together in `src/trackers.js`:
 
 1. Add a row to `trackerInfo`: `label`, `ids` (how its ids look, shown to the assistant) and `configured(config)`.
-2. Write a function `linear(providers)` that returns the tracker interface documented at the top of the file: `search`, `read`, `loadParent`, `createTask`, `destination`, `format` and `estimateLine`. The `jira` function is the closest example.
+2. Write a function `linear(providers)` that returns the tracker interface documented at the top of the file: `search`, `read`, `loadParent`, `createTask`, `loadTask`, `updateTask`, `setStatus`, `destination`, `format` and `estimateLine`. The `jira` function is the closest example.
 3. Add it to `makeTrackers`, and teach `resolveTicket` the shape of its ids (as `PROJ-123` is Jira).
 4. Add its API client to `Providers.client` in `src/providers.js`, and its settings to `configKeys`.
 5. Add a case to `test/trackers.test.js` with a mocked `fetch`, as the existing ones do.

@@ -8,6 +8,9 @@ import { clip } from './compact.js';
 //   read(id, continuation, { full })  -> { ticket, discussion }
 //   loadParent(id)                    -> parent { id, title, snapshot, ... } that tasks are created under
 //   createTask(parent, task)          -> { id, web_url }
+//   loadTask(parent, ref)             -> { id, web_url, title, description, state }; throws when ref is not a child of parent
+//   updateTask(task, { title, description? }) rewrites the text only, never the estimate
+//   setStatus(task, status, { hours, state }) -> { state, changed, hoursLogged?, warning? }; status is in-progress or done
 //   destination(parent), format, estimateLine(language, hours)
 
 // What the assistant is told about each tracker, and when it counts as configured. A new tracker adds a row here,
@@ -22,6 +25,19 @@ const JIRA_KEY = /^[A-Za-z][A-Za-z0-9_]+-\d+$/;
 const GITHUB_REF = /^(?:([\w.-]+\/[\w.-]+))?#(\d+)$/;
 const compact = object => Object.fromEntries(Object.entries(object).filter(([, v]) => v !== undefined && v !== null && v !== '' && !(Array.isArray(v) && !v.length)));
 const hoursLabel = (language, hours) => `${language === 'fr' ? 'Charge estimée' : 'Estimated effort'}: ${hours} ${language === 'fr' ? 'heures' : 'hours'}`;
+
+// Every project names its states itself, so they are matched by the tracker's own category, then by the usual names.
+const USUAL = { 'in-progress': /^(in progress|active|doing|committed|en cours)/i, done: /^(done|closed|completed?|resolved|termin|ferm)/i };
+const NOT_USUAL = /cancel|reject|won.?t|annul|abandon|duplicat|hold|block/i; // same category, different meaning
+function pickState(candidates, status, wanted) {
+  const usable = candidates.filter(c => !NOT_USUAL.test(c.name));
+  const match = wanted ? candidates.find(c => c.name.toLowerCase() === wanted.toLowerCase()) : usable.find(c => USUAL[status].test(c.name)) ?? (usable.length === 1 ? usable[0] : undefined);
+  if (!match) throw new Error(candidates.length ? `Choose the "${status}" state with state: ${candidates.map(c => c.name).join(', ')}` : `This task's workflow offers no "${status}" state from where it is now`);
+  return match;
+}
+const notChild = (ref, parent) => new Error(`${ref.id} is not a child of ${parent.id}; only the ticket's own tasks can be updated`);
+// Already there, or further: never log time twice, never reopen a finished task.
+const settled = (current, status) => current === 'done' || current === status;
 
 export function defaultTracker(config) {
   if (trackerNames.includes(config.TICKET_TRACKER)) return config.TICKET_TRACKER;
@@ -61,6 +77,31 @@ function azure(providers) {
       return { id: parent.id, rev: parent.rev, title: parent.fields['System.Title'], fields: parent.fields, snapshot: azureSnapshot(parent.fields) };
     },
     createTask: (parent, task) => providers.createTask(parent, task),
+    async loadTask(parent, ref) {
+      const task = await providers.ticket(ref.id);
+      if (!task.relations?.some(r => r.rel === 'System.LinkTypes.Hierarchy-Reverse' && r.url?.endsWith(`/${parent.id}`))) throw notChild(ref, parent);
+      return { id: task.id, rev: task.rev, web_url: task._links?.html?.href, title: task.fields['System.Title'], description: task.fields['System.Description'] ?? '', state: task.fields['System.State'], fields: task.fields };
+    },
+    updateTask: (task, { title, description }) => providers.updateTicket(task.id, task.rev, { 'System.Title': title, ...(description === undefined ? {} : { 'System.Description': description }) }),
+    async setStatus(task, status, { hours, state } = {}) {
+      const states = await providers.taskStates(task.fields['System.WorkItemType']);
+      const current = { InProgress: 'in-progress', Resolved: 'in-progress', Completed: 'done', Removed: 'done' }[states.find(s => s.name === task.state)?.category];
+      if (settled(current, status)) return { state: task.state, changed: false };
+      const name = pickState(states.filter(s => s.category === (status === 'done' ? 'Completed' : 'InProgress')), status, state).name;
+      const write = fields => providers.updateTicket(task.id, task.rev, { 'System.State': name, ...fields });
+      if (status !== 'done') { await write({}); return { state: name, changed: true }; }
+      const spent = hours === undefined ? {} : { 'Microsoft.VSTS.Scheduling.CompletedWork': Number(((task.fields['Microsoft.VSTS.Scheduling.CompletedWork'] ?? 0) + hours).toFixed(2)) };
+      // Some processes (Scrum) empty Remaining Work themselves and refuse a 0, others have no Completed Work. A 400 writes nothing.
+      const attempts = [{ ...spent, 'Microsoft.VSTS.Scheduling.RemainingWork': 0 }, spent, ...(hours === undefined ? [] : [{}])];
+      for (const [i, fields] of attempts.entries()) {
+        try { await write(fields); }
+        catch (error) {
+          if (!(error instanceof ApiError) || error.status !== 400 || i === attempts.length - 1) throw error;
+          continue;
+        }
+        return { state: name, changed: true, ...(hours === undefined ? {} : i === 2 ? { warning: 'State changed, but this project refused the hours in Completed Work' } : { hoursLogged: hours }) };
+      }
+    },
     estimateLine: (language, hours) => `<p><strong>${hoursLabel(language, hours).replace(':', ':</strong>')}</p>`,
   };
 }
@@ -177,6 +218,27 @@ function jira(providers) {
       }
       return { id: created.key, web_url: `${base()}/browse/${created.key}` };
     },
+    async loadTask(parent, ref) {
+      const issue = await api().request(`/rest/api/2/issue/${encodeURIComponent(ref.id)}`, { query: { fields: 'summary,description,status,parent' } });
+      const f = issue.fields ?? {};
+      if (f.parent?.key !== parent.key) throw notChild(ref, parent);
+      return { id: issue.key, web_url: `${base()}/browse/${issue.key}`, title: f.summary, description: f.description ?? '', state: f.status?.name, category: f.status?.statusCategory?.key };
+    },
+    updateTask: (task, { title, description }) => api().request(`/rest/api/2/issue/${encodeURIComponent(task.id)}`, { method: 'PUT', body: { fields: { summary: title, ...(description === undefined ? {} : { description }) } } }),
+    async setStatus(task, status, { hours, state } = {}) {
+      if (settled({ indeterminate: 'in-progress', done: 'done' }[task.category], status)) return { state: task.state, changed: false };
+      const route = `/rest/api/2/issue/${encodeURIComponent(task.id)}`;
+      const { transitions = [] } = await api().request(`${route}/transitions`);
+      const category = status === 'done' ? 'done' : 'indeterminate';
+      const target = pickState(transitions.filter(t => t.to?.statusCategory?.key === category).map(t => ({ id: t.id, name: t.to.name })), status, state);
+      await api().request(`${route}/transitions`, { method: 'POST', body: { transition: { id: target.id } } });
+      const result = { state: target.name, changed: true };
+      if (status !== 'done' || hours === undefined) return result;
+      // The status is already changed, so a refused worklog is a warning, not a failure. Jira logs no less than a minute.
+      try { await api().request(`${route}/worklog`, { method: 'POST', query: { adjustEstimate: 'new', newEstimate: '0m' }, body: { timeSpentSeconds: Math.max(60, Math.round(hours * 3600)) } }); }
+      catch (error) { return { ...result, warning: `Status changed, but the time was not logged: ${error.message}` }; }
+      return { ...result, hoursLogged: hours };
+    },
     estimateLine: (language, hours) => `\n\n*${hoursLabel(language, hours).replace(':', ':*')}`,
   };
 }
@@ -243,6 +305,20 @@ function github(providers) {
       try { await api().request(route(parent.repo, `/issues/${parent.number}/sub_issues`), { method: 'POST', body: { sub_issue_id: created.id } }); }
       catch { linked = false; }
       return { id: created.number, web_url: created.html_url, ...(linked ? {} : { warning: 'Created, but not linked as a sub-issue; the body references the parent.' }) };
+    },
+    async loadTask(parent, ref) {
+      // shortcut: the first 100 sub-issues, which is GitHub's own limit per issue
+      const children = await api().request(route(parent.repo, `/issues/${parent.number}/sub_issues`), { query: { per_page: 100 } });
+      const issue = children.find(c => c.number === ref.number && (c.repository_url ? refOf(c) : `${parent.repo}#${c.number}`).toLowerCase() === ref.id.toLowerCase());
+      if (!issue) throw notChild(ref, parent);
+      return { id: ref.id, repo: ref.repo, number: ref.number, web_url: issue.html_url, title: issue.title, description: issue.body ?? '', state: issue.state };
+    },
+    updateTask: (task, { title, description }) => api().request(route(task.repo, `/issues/${task.number}`), { method: 'PATCH', body: { title, ...(description === undefined ? {} : { body: description }) } }),
+    async setStatus(task, status, { hours } = {}) {
+      if (task.state === 'closed') return { state: 'closed', changed: false };
+      if (status !== 'done') return { state: task.state, changed: false, warning: 'GitHub issues are only open or closed; there is no in-progress state to set' };
+      await api().request(route(task.repo, `/issues/${task.number}`), { method: 'PATCH', body: { state: 'closed', state_reason: 'completed' } });
+      return { state: 'closed', changed: true, ...(hours === undefined ? {} : { warning: 'GitHub issues have no time field; the hours were not logged' }) };
     },
     estimateLine: (language, hours) => `\n\n**${hoursLabel(language, hours).replace(':', ':**')}`,
   };
