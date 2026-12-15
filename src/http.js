@@ -1,8 +1,24 @@
 export class ApiError extends Error {
-  constructor(status, method) {
-    super(`Remote API returned HTTP ${status} for ${method}. Check access, identifiers, and provider configuration.`);
+  constructor(status, method, details = []) {
+    const base = `Remote API returned HTTP ${status} for ${method}.`;
+    super(details.length ? `${base} The server said: ${details.join('; ')}` : `${base} Check access, identifiers, and provider configuration.`);
     this.status = status;
+    this.details = details;
   }
+}
+
+// A 400 names what the request got wrong. Only Jira's validation shape is read: errorMessages (strings)
+// and errors (field -> string). Anything else in the body is dropped, and each message is clipped.
+const clean = value => String(value).replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 200);
+export async function validationDetails(response) {
+  if (response.status !== 400) return [];
+  let body;
+  try { body = JSON.parse((await response.text()).slice(0, 20_000)); } catch { return []; }
+  if (!body || typeof body !== 'object') return [];
+  const messages = Array.isArray(body.errorMessages) ? body.errorMessages.filter(m => typeof m === 'string').map(clean) : [];
+  const fields = body.errors && typeof body.errors === 'object' && !Array.isArray(body.errors)
+    ? Object.entries(body.errors).filter(([, m]) => typeof m === 'string').map(([field, m]) => `${clean(field).slice(0, 60)}: ${clean(m)}`) : [];
+  return [...messages, ...fields].filter(Boolean).slice(0, 10);
 }
 
 // OpenSSL verification failures. Corporate proxies and endpoint antivirus (Zscaler, Kaspersky, Netskope…)
@@ -22,7 +38,8 @@ export class NetworkError extends Error {
   }
 }
 
-// Never return raw error bodies or request headers: they may contain credentials.
+// Never return raw error bodies or request headers: they may contain credentials. A 400's field
+// validation messages are the one exception (see validationDetails).
 export class Http {
   constructor(base, headers = {}, fetchImpl = globalThis.fetch) {
     const url = new URL(base);
@@ -46,7 +63,7 @@ export class Http {
         body: body === undefined ? undefined : JSON.stringify(body),
       });
     } catch (error) { throw new NetworkError(method, error); }
-    if (!response.ok) throw new ApiError(response.status, method);
+    if (!response.ok) throw new ApiError(response.status, method, await validationDetails(response));
     if (response.status === 204) return null;
     const text = await response.text();
     if (text.length > 12_000_000) throw new Error('API response exceeds 12 MB limit; narrow the request.');

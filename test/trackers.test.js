@@ -81,6 +81,19 @@ test('Jira sub-tasks carry the estimate, and creation retries without time track
   await assert.rejects(subtaskTrackers.jira.loadParent({ id: 'PROJ-2' }), /sub-task/);
 });
 
+test('a refused Jira sub-task says which field Jira rejected', async () => {
+  const refusal = { errorMessages: [], errors: { issuetype: 'Specify a valid issue type', assignee: 'User\n"me" does not exist' } };
+  const { trackers, calls } = mock({
+    'GET /rest/api/2/issue/PROJ-1': () => ({ key: 'PROJ-1', fields: { summary: 'Export', issuetype: { name: 'Story', subtask: false }, project: { key: 'PROJ' }, status: { name: 'To Do' } } }),
+    'POST /rest/api/2/issue': () => [400, refusal],
+  });
+  const parent = await trackers.jira.loadParent({ id: 'PROJ-1' });
+  const error = await trackers.jira.createTask(parent, { title: 'T', description: 'D', estimatedHours: 1 }).catch(e => e);
+  assert.equal(calls.filter(c => c.method === 'POST').length, 2, 'still retries once without the estimate');
+  assert.match(error.message, /HTTP 400 for POST\. The server said: issuetype: Specify a valid issue type; assignee: User "me" does not exist$/);
+  assert.equal(error.status, 400);
+});
+
 test('GitHub search scopes to issues in the default repository', async () => {
   const { trackers, calls } = mock({ 'GET /search/issues': () => ({ total_count: 1, items: [{ number: 7, title: 'Bug', state: 'open', repository_url: 'https://api.github.com/repos/acme/app', labels: [{ name: 'bug' }], assignees: [{ login: 'ana' }] }] }) });
   const result = await trackers.github.search({ query: 'is:open label:bug' });

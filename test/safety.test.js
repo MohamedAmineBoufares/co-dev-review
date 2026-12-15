@@ -228,3 +228,17 @@ test('token values are redacted wherever they appear, including inside result da
   assert.match(redactSecrets(config, 'token glpat-secret123 here'), /token \[REDACTED\] here/);
   assert.equal(redactSecrets(config, 'nothing to hide'), 'nothing to hide', 'an empty token value never matches');
 });
+
+test('error bodies stay private: only a 400\'s validation messages are read, clipped', async () => {
+  const { Http } = await import('../src/http.js');
+  const reply = (status, body) => new Http('https://api.example.com', {}, async () => new Response(JSON.stringify(body), { status }));
+  const failure = async (status, body) => reply(status, body).request('/x', { method: 'POST', body: {} }).catch(e => e);
+  const secret = { message: 'token glpat-secret123', headers: { Authorization: 'Bearer abc' }, errorMessages: ['Bad'] };
+  assert.doesNotMatch((await failure(400, secret)).message, /glpat|Bearer/, 'only errorMessages and errors are read');
+  assert.match((await failure(400, secret)).message, /The server said: Bad$/);
+  assert.doesNotMatch((await failure(401, { errorMessages: ['Bad'] })).message, /Bad/, 'other statuses keep the plain message');
+  const long = await failure(400, { errors: Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`f${i}`, 'x'.repeat(500)])) });
+  assert.equal(long.details.length, 10);
+  assert.ok(long.details.every(d => d.length <= 210));
+  assert.match((await failure(400, 'not an object')).message, /Check access/);
+});

@@ -61,7 +61,7 @@ The only writes are the comments, replies and tasks you approved, plus resolving
 
 What you leave unticked at approval is kept with the draft on your machine. The next review of the same project gets the most recent of those comments (severity, path and the first 160 characters) as `rejectedBefore`. Nothing leaves your machine for this; delete the drafts in the state folder to forget them.
 
-Reading is guarded too. Everything that comes from repositories, tickets and analyses is treated as untrusted data, never as instructions. Tokens are redacted from error messages, and the trace never records bodies, source text or tokens.
+Reading is guarded too. Everything that comes from repositories, tickets and analyses is treated as untrusted data, never as instructions. Tokens are redacted from error messages, and error bodies are never shown, with one exception: when a host answers HTTP 400, its validation messages (Jira's `errorMessages` and per-field `errors`, at most ten, each clipped) are added to the error so you can see which field was refused. The trace never records bodies, source text or tokens.
 
 ## The limits of this protection
 
