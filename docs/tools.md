@@ -108,8 +108,8 @@ While a ticket is being implemented, `prepare_updates` and `track` keep its chil
 
 | Tracker | In progress, done | Time when done |
 | --- | --- | --- |
-| Azure DevOps | The project's own state in the In Progress or Completed category | Added to Completed Work; Remaining Work set to 0 (or left to the process when it refuses) |
-| Jira | The workflow's own transition to that status category | A worklog on the sub-task; remaining estimate set to 0 |
+| Azure DevOps | The project's own state in the In Progress or Completed category | Added to Completed Work, or written as a comment when the Task type has no such field (Scrum); Remaining Work set to 0 (or left to the process when it refuses) |
+| Jira | The workflow's own transition to that status category, through in progress when done cannot be reached directly | A worklog on the sub-task; remaining estimate set to 0 |
 | GitHub | Done closes the issue; there is no in-progress state | Not supported |
 
 - The original estimate never changes, including the estimate line in a rewritten description.

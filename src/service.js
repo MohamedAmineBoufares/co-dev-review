@@ -199,7 +199,7 @@ export class Service {
         entry.startedAt = new Date(now).toISOString();
         await this.store.saveJournal(id, journal);
       }
-      const result = await this.tracker(draft).setStatus(await this.loadDraftTask(draft, item), status, { hours, state });
+      const result = await this.tracker(draft).setStatus(await this.loadDraftTask(draft, item), status, { hours, state, language: draft.language });
       entry.status = result.state;
       await this.store.saveJournal(id, journal);
       return { itemId, taskId: item.taskId, ...result, ...(status === 'done' && hours === undefined ? { note: 'No time logged: the task was never marked in-progress. Pass spentHours if the user gives it.' } : {}) };

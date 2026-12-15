@@ -199,11 +199,13 @@ test('Azure: a wrong task is corrected with its estimate kept, then moved to in 
   const task = { id: 43, rev: 3, relations: [{ rel: 'System.LinkTypes.Hierarchy-Reverse', url: 'https://dev.azure.com/org/_apis/wit/workItems/42' }],
     fields: { 'System.WorkItemType': 'Task', 'System.Title': 'PDF export', 'System.Description': oldText, 'System.State': 'To Do', 'Microsoft.VSTS.Scheduling.OriginalEstimate': 8, 'Microsoft.VSTS.Scheduling.CompletedWork': 1 } };
   let refuseRemaining = true;
+  let taskFields = [{ referenceName: 'Microsoft.VSTS.Scheduling.CompletedWork' }];
   const mocked = mock({
     'GET /org/P/_apis/wit/workitems/42': () => ({ id: 42, rev: 1, fields: { 'System.WorkItemType': 'User Story', 'System.Title': 'CSV export' } }),
     'GET /org/P/_apis/wit/workitems/43': () => task,
     'GET /org/P/_apis/wit/workitems/99': () => ({ id: 99, rev: 1, fields: { 'System.WorkItemType': 'Task', 'System.Title': 'Other' }, relations: [] }),
     'GET /org/P/_apis/wit/workitemtypes/Task/states': () => ({ value: [{ name: 'To Do', category: 'Proposed' }, { name: 'In Progress', category: 'InProgress' }, { name: 'Done', category: 'Completed' }, { name: 'Removed', category: 'Removed' }] }),
+    'GET /org/P/_apis/wit/workitemtypes/Task/fields': () => ({ value: taskFields }),
     'PATCH /org/P/_apis/wit/workitems/43': ({ body }) => {
       if (refuseRemaining && body.some(op => op.path.endsWith('RemainingWork'))) return [400, {}];
       for (const op of body.slice(1)) task.fields[op.path.slice('/fields/'.length)] = op.value;
@@ -241,6 +243,13 @@ test('Azure: a wrong task is corrected with its estimate kept, then moved to in 
   assert.equal((await service.track(draft.id, { itemId: 'T1', status: 'done' })).changed, false);
   assert.equal((await service.track(draft.id, { itemId: 'T1', status: 'in-progress' })).changed, false, 'a finished task is not reopened');
   assert.equal(mocked.calls.filter(c => c.method === 'PATCH').length, writes, 'so time is never logged twice');
+
+  taskFields = [];
+  task.fields['System.State'] = 'To Do';
+  const scrum = await service.track(draft.id, { itemId: 'T1', status: 'done', spentHours: 1.5 });
+  assert.deepEqual([scrum.hoursLogged, scrum.loggedIn], [1.5, 'a comment']);
+  assert.equal(task.fields['System.History'], 'Time spent: 1.5 h', 'a Scrum task has no Completed Work field');
+  assert.equal(task.fields['Microsoft.VSTS.Scheduling.CompletedWork'], 3);
 });
 
 test('Jira: transitions are picked by category, time goes to the worklog, and tasks nobody approved stay put', async t => {
@@ -284,6 +293,16 @@ test('Jira: transitions are picked by category, time goes to the worklog, and ta
   transitions.splice(0, 4, { id: '5', to: { name: 'Review', statusCategory: { key: 'indeterminate' } } }, { id: '6', to: { name: 'Analysis', statusCategory: { key: 'indeterminate' } } });
   await assert.rejects(service.track(second.id, { itemId: 'T1', status: 'in-progress' }), /Choose the "in-progress" state with state: Review, Analysis/);
   assert.equal((await service.track(second.id, { itemId: 'T1', status: 'in-progress', state: 'analysis' })).state, 'Analysis');
+});
+
+test('Jira: a task that was never started still reaches done when the workflow goes through in progress', async () => {
+  const flow = { 'TO DO': { id: '11', to: { name: 'In Progress', statusCategory: { key: 'indeterminate' } } }, 'In Progress': { id: '21', to: { name: 'DONE', statusCategory: { key: 'done' } } } };
+  let status = 'TO DO';
+  const { trackers } = mock({
+    'GET /rest/api/2/issue/PE-2/transitions': () => ({ transitions: [flow[status]] }),
+    'POST /rest/api/2/issue/PE-2/transitions': ({ body }) => { assert.equal(body.transition.id, flow[status].id); status = flow[status].to.name; return {}; },
+  });
+  assert.deepEqual(await trackers.jira.setStatus({ id: 'PE-2', state: 'TO DO', category: 'new' }, 'done'), { state: 'DONE', changed: true });
 });
 
 test('GitHub: a sub-issue keeps its estimate and parent lines, and is closed when done', async t => {

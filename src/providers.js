@@ -82,6 +82,9 @@ export class Providers {
   async taskStates(type) {
     return (await this.client('azure').request(`/${this.azureProject()}/_apis/wit/workitemtypes/${e(type)}/states`, { query: { 'api-version': '7.1' } })).value ?? [];
   }
+  async taskFields(type) {
+    return (await this.client('azure').request(`/${this.azureProject()}/_apis/wit/workitemtypes/${e(type)}/fields`, { query: { 'api-version': '7.1' } })).value ?? [];
+  }
   // The rev test refuses the write when someone changed the work item since it was read.
   async updateTicket(id, rev, fields) {
     const body = [{ op: 'test', path: '/rev', value: rev }, ...Object.entries(fields).map(([key, value]) => ({ op: 'add', path: `/fields/${key}`, value }))];

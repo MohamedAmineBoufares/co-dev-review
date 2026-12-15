@@ -10,7 +10,7 @@ import { clip } from './compact.js';
 //   createTask(parent, task)          -> { id, web_url }
 //   loadTask(parent, ref)             -> { id, web_url, title, description, state }; throws when ref is not a child of parent
 //   updateTask(task, { title, description? }) rewrites the text only, never the estimate
-//   setStatus(task, status, { hours, state }) -> { state, changed, hoursLogged?, warning? }; status is in-progress or done
+//   setStatus(task, status, { hours, state, language }) -> { state, changed, hoursLogged?, warning? }; status is in-progress or done
 //   destination(parent), format, estimateLine(language, hours)
 
 // What the assistant is told about each tracker, and when it counts as configured. A new tracker adds a row here,
@@ -83,15 +83,18 @@ function azure(providers) {
       return { id: task.id, rev: task.rev, web_url: task._links?.html?.href, title: task.fields['System.Title'], description: task.fields['System.Description'] ?? '', state: task.fields['System.State'], fields: task.fields };
     },
     updateTask: (task, { title, description }) => providers.updateTicket(task.id, task.rev, { 'System.Title': title, ...(description === undefined ? {} : { 'System.Description': description }) }),
-    async setStatus(task, status, { hours, state } = {}) {
+    async setStatus(task, status, { hours, state, language } = {}) {
       const states = await providers.taskStates(task.fields['System.WorkItemType']);
       const current = { InProgress: 'in-progress', Resolved: 'in-progress', Completed: 'done', Removed: 'done' }[states.find(s => s.name === task.state)?.category];
       if (settled(current, status)) return { state: task.state, changed: false };
       const name = pickState(states.filter(s => s.category === (status === 'done' ? 'Completed' : 'InProgress')), status, state).name;
       const write = fields => providers.updateTicket(task.id, task.rev, { 'System.State': name, ...fields });
       if (status !== 'done') { await write({}); return { state: name, changed: true }; }
-      const spent = hours === undefined ? {} : { 'Microsoft.VSTS.Scheduling.CompletedWork': Number(((task.fields['Microsoft.VSTS.Scheduling.CompletedWork'] ?? 0) + hours).toFixed(2)) };
-      // Some processes (Scrum) empty Remaining Work themselves and refuse a 0, others have no Completed Work. A 400 writes nothing.
+      const COMPLETED = 'Microsoft.VSTS.Scheduling.CompletedWork';
+      // Scrum tasks have no Completed Work: the time goes to the task's discussion instead of being lost.
+      const inField = hours !== undefined && (await providers.taskFields(task.fields['System.WorkItemType'])).some(f => f.referenceName === COMPLETED);
+      const spent = hours === undefined ? {} : inField ? { [COMPLETED]: Number(((task.fields[COMPLETED] ?? 0) + hours).toFixed(2)) } : { 'System.History': `${language === 'fr' ? 'Temps passé' : 'Time spent'}: ${hours} h` };
+      // Some processes (Scrum) empty Remaining Work themselves and refuse a 0. A 400 writes nothing.
       const attempts = [{ ...spent, 'Microsoft.VSTS.Scheduling.RemainingWork': 0 }, spent, ...(hours === undefined ? [] : [{}])];
       for (const [i, fields] of attempts.entries()) {
         try { await write(fields); }
@@ -99,7 +102,7 @@ function azure(providers) {
           if (!(error instanceof ApiError) || error.status !== 400 || i === attempts.length - 1) throw error;
           continue;
         }
-        return { state: name, changed: true, ...(hours === undefined ? {} : i === 2 ? { warning: 'State changed, but this project refused the hours in Completed Work' } : { hoursLogged: hours }) };
+        return { state: name, changed: true, ...(hours === undefined ? {} : i === 2 ? { warning: 'State changed, but this project refused the hours' } : { hoursLogged: hours, loggedIn: inField ? 'Completed Work' : 'a comment' }) };
       }
     },
     estimateLine: (language, hours) => `<p><strong>${hoursLabel(language, hours).replace(':', ':</strong>')}</p>`,
@@ -228,10 +231,17 @@ function jira(providers) {
     async setStatus(task, status, { hours, state } = {}) {
       if (settled({ indeterminate: 'in-progress', done: 'done' }[task.category], status)) return { state: task.state, changed: false };
       const route = `/rest/api/2/issue/${encodeURIComponent(task.id)}`;
-      const { transitions = [] } = await api().request(`${route}/transitions`);
-      const category = status === 'done' ? 'done' : 'indeterminate';
-      const target = pickState(transitions.filter(t => t.to?.statusCategory?.key === category).map(t => ({ id: t.id, name: t.to.name })), status, state);
-      await api().request(`${route}/transitions`, { method: 'POST', body: { transition: { id: target.id } } });
+      const offered = async to => ((await api().request(`${route}/transitions`)).transitions ?? [])
+        .filter(t => t.to?.statusCategory?.key === (to === 'done' ? 'done' : 'indeterminate')).map(t => ({ id: t.id, name: t.to.name }));
+      const move = target => api().request(`${route}/transitions`, { method: 'POST', body: { transition: { id: target.id } } });
+      let targets = await offered(status);
+      // Many workflows only reach done from in progress.
+      if (!targets.length && status === 'done' && task.category === 'new') {
+        await move(pickState(await offered('in-progress'), 'in-progress'));
+        targets = await offered('done');
+      }
+      const target = pickState(targets, status, state);
+      await move(target);
       const result = { state: target.name, changed: true };
       if (status !== 'done' || hours === undefined) return result;
       // The status is already changed, so a refused worklog is a warning, not a failure. Jira logs no less than a minute.
