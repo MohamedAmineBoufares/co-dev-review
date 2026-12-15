@@ -24,6 +24,7 @@ const QUESTIONS = [
   ['JIRA_URL', 'Jira URL, e.g. https://your-site.atlassian.net, optional'],
   ['JIRA_EMAIL', 'Jira account email (Jira Cloud only; leave empty for Server/Data Center)'],
   ['JIRA_TOKEN', 'Jira API token (Cloud) or personal access token (Server/Data Center)'],
+  ['JIRA_ASSIGNEE', 'Assignee for created Jira sub-tasks: name, email or accountId (empty: yourself), optional'],
   ['SONAR_URL', 'Sonar URL', 'https://sonarcloud.io'],
   ['SONAR_TOKEN', 'Sonar token, optional'],
   ['SONAR_PROJECT_KEY', 'Sonar project key, optional'],

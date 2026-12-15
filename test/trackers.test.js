@@ -67,14 +67,15 @@ test('Jira sub-tasks carry the estimate, and creation retries without time track
   const { trackers, calls } = mock({
     'GET /rest/api/2/issue/PROJ-1': () => ({ key: 'PROJ-1', fields: { summary: 'Export', issuetype: { name: 'Story', subtask: false }, project: { key: 'PROJ' }, status: { name: 'To Do' } } }),
     'POST /rest/api/2/issue': ({ body }) => (++attempts === 1 && body.fields.timetracking ? [400, {}] : { key: 'PROJ-3' }),
+    'GET /rest/api/2/project/PROJ': () => ({ key: 'PROJ', issueTypes: [{ id: '10001', name: 'Story', subtask: false }, { id: '10007', name: 'Subtask', subtask: true }] }),
   });
   const parent = await trackers.jira.loadParent({ id: 'PROJ-1' });
-  const created = await trackers.jira.createTask(parent, { title: 'Write tests', description: 'Cover it', estimatedHours: 3, assignedTo: 'acc-1' });
+  const created = await trackers.jira.createTask(parent, { title: 'Write tests', description: 'Cover it', estimatedHours: 3, assignedTo: '5b10ac8d82e05b22cc7d4ef5' });
   const posts = calls.filter(c => c.method === 'POST');
   assert.deepEqual(posts[0].body.fields.timetracking, { originalEstimate: '3h' });
-  assert.equal(posts[0].body.fields.issuetype.name, 'Sub-task');
+  assert.deepEqual(posts[0].body.fields.issuetype, { id: '10007' }, 'the project\'s own sub-task type, here a team-managed "Subtask"');
   assert.deepEqual(posts[0].body.fields.parent, { key: 'PROJ-1' });
-  assert.deepEqual(posts[0].body.fields.assignee, { accountId: 'acc-1' }, 'Cloud assigns by accountId');
+  assert.deepEqual(posts[0].body.fields.assignee, { accountId: '5b10ac8d82e05b22cc7d4ef5' }, 'an accountId is used as is');
   assert.equal(posts[1].body.fields.timetracking, undefined);
   assert.deepEqual(created, { id: 'PROJ-3', web_url: 'https://acme.atlassian.net/browse/PROJ-3' });
   const { trackers: subtaskTrackers } = mock({ 'GET /rest/api/2/issue/PROJ-2': () => ({ key: 'PROJ-2', fields: { issuetype: { subtask: true } } }) });
@@ -86,12 +87,47 @@ test('a refused Jira sub-task says which field Jira rejected', async () => {
   const { trackers, calls } = mock({
     'GET /rest/api/2/issue/PROJ-1': () => ({ key: 'PROJ-1', fields: { summary: 'Export', issuetype: { name: 'Story', subtask: false }, project: { key: 'PROJ' }, status: { name: 'To Do' } } }),
     'POST /rest/api/2/issue': () => [400, refusal],
+    'GET /rest/api/2/project/PROJ': () => ({ key: 'PROJ', issueTypes: [{ id: '10001', name: 'Story', subtask: false }, { id: '10007', name: 'Subtask', subtask: true }] }),
+    'GET /rest/api/2/myself': () => ({ accountId: '712020:f9261f30-2d5b-4dc6-b490-000000000000' }),
   });
   const parent = await trackers.jira.loadParent({ id: 'PROJ-1' });
   const error = await trackers.jira.createTask(parent, { title: 'T', description: 'D', estimatedHours: 1 }).catch(e => e);
   assert.equal(calls.filter(c => c.method === 'POST').length, 2, 'still retries once without the estimate');
   assert.match(error.message, /HTTP 400 for POST\. The server said: issuetype: Specify a valid issue type; assignee: User "me" does not exist$/);
   assert.equal(error.status, 400);
+});
+
+test('Jira sub-tasks go to the named person, or to the token owner when no assignee is set', async () => {
+  const people = [
+    { accountId: 'a-ana', displayName: 'Ana Silva', emailAddress: 'ana@acme.io', active: true },
+    { accountId: 'a-anabel', displayName: 'Anabel Roy', active: true },
+    { accountId: 'a-old', displayName: 'Ana Silva', active: false },
+  ];
+  const routes = extra => mock({
+    'GET /rest/api/2/issue/PROJ-1': () => ({ key: 'PROJ-1', fields: { summary: 'Export', issuetype: { name: 'Story', subtask: false }, project: { key: 'PROJ' }, status: { name: 'To Do' } } }),
+    'POST /rest/api/2/issue': () => ({ key: 'PROJ-3' }),
+    'GET /rest/api/2/project/PROJ': () => ({ issueTypes: [{ id: '5', name: 'Sous-tâche', subtask: true }] }),
+    'GET /rest/api/2/myself': () => ({ accountId: '712020:me', name: 'me' }),
+    'GET /rest/api/2/user/search': ({ query }) => people.filter(p => p.displayName.toLowerCase().includes(query.query.toLowerCase()) || p.emailAddress === query.query),
+  }, extra);
+  const assigneeOf = async (assignedTo, extra) => {
+    const { trackers, calls } = routes(extra);
+    const parent = await trackers.jira.loadParent({ id: 'PROJ-1' });
+    await trackers.jira.createTask(parent, { title: 'T', description: 'D', estimatedHours: 1, assignedTo });
+    const post = calls.find(c => c.method === 'POST');
+    return { assignee: post.body.fields.assignee, type: post.body.fields.issuetype };
+  };
+  assert.deepEqual(await assigneeOf(undefined), { assignee: { accountId: '712020:me' }, type: { id: '5' } }, 'no assignee: the token owner; a translated sub-task type is found too');
+  assert.deepEqual((await assigneeOf('Ana Silva')).assignee, { accountId: 'a-ana' }, 'exact display name, inactive users ignored');
+  assert.deepEqual((await assigneeOf('ana@acme.io')).assignee, { accountId: 'a-ana' });
+  assert.deepEqual((await assigneeOf(undefined, { JIRA_ASSIGNEE: 'Anabel' })).assignee, { accountId: 'a-anabel' }, 'JIRA_ASSIGNEE is resolved the same way');
+  await assert.rejects(assigneeOf('Ana'), /matches several people \(Ana Silva, Anabel Roy\)/);
+  await assert.rejects(assigneeOf('Zed'), /No active Jira user matches assignee "Zed"/);
+  const { trackers } = mock({
+    'GET /rest/api/2/issue/PROJ-1': () => ({ key: 'PROJ-1', fields: { issuetype: { subtask: false }, project: { key: 'PROJ' } } }),
+    'GET /rest/api/2/project/PROJ': () => ({ issueTypes: [{ id: '1', name: 'Story', subtask: false }] }),
+  });
+  await assert.rejects(trackers.jira.createTask(await trackers.jira.loadParent({ id: 'PROJ-1' }), { title: 'T', description: 'D', estimatedHours: 1, assignedTo: '5b10ac8d82e05b22cc7d4ef5' }), /has no sub-task issue type/);
 });
 
 test('GitHub search scopes to issues in the default repository', async () => {
@@ -125,6 +161,8 @@ test('a Jira task draft publishes only while the parent is unchanged', async t =
   const { providers, calls } = mock({
     'GET /rest/api/2/issue/PROJ-1': () => ({ key: 'PROJ-1', fields: { summary, issuetype: { name: 'Story' }, project: { key: 'PROJ' }, status: { name: 'To Do' } } }),
     'POST /rest/api/2/issue': () => ({ key: `PROJ-${10 + calls.filter(c => c.method === 'POST').length}` }),
+    'GET /rest/api/2/project/PROJ': () => ({ key: 'PROJ', issueTypes: [{ id: '10001', name: 'Story', subtask: false }, { id: '10007', name: 'Subtask', subtask: true }] }),
+    'GET /rest/api/2/myself': () => ({ accountId: '712020:f9261f30-2d5b-4dc6-b490-000000000000' }),
   });
   const store = new Store(root);
   const service = new Service(config, { providers, store });

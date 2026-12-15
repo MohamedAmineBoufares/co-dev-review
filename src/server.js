@@ -239,7 +239,7 @@ const plannedTask = z.object({
   title: z.string().trim().min(1).max(255),
   description: text().describe("Final task description in the tracker's format (Azure DevOps HTML, Jira wiki markup, GitHub Markdown): scope, completion criteria, dependencies and estimate assumptions"),
   estimatedHours: z.coerce.number().positive().max(100000).describe('Required effort estimate in hours, not a promised completion date. Azure: Original Estimate and Remaining Work; Jira: Original Estimate; GitHub: written in the body.'),
-  assignedTo: z.string().trim().min(1).max(256).optional().describe('Azure: email or unique name; Jira Cloud: accountId (Server: user name); GitHub: login. Defaults to AZURE_DEVOPS_ASSIGNEE, JIRA_ASSIGNEE or GITHUB_ASSIGNEE'),
+  assignedTo: z.string().trim().min(1).max(256).optional().describe('Azure: email or unique name; Jira: display name, email or accountId; GitHub: login. Defaults to AZURE_DEVOPS_ASSIGNEE, JIRA_ASSIGNEE (else the Jira token owner) or GITHUB_ASSIGNEE'),
 });
 const ticketRef = z.preprocess(value => (typeof value === 'number' ? String(value) : value), z.string().trim().regex(/^(?:[A-Za-z][A-Za-z0-9_]+-\d+|(?:[\w.-]+\/[\w.-]+)?#\d+|\d+)$/, 'Ticket ids look like 42 (Azure), PROJ-123 (Jira) or owner/repo#45 (GitHub)'))
   .describe(`Ticket id: ${setup.ticketIds}`);

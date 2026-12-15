@@ -73,6 +73,33 @@ function jira(providers) {
   const api = () => providers.client('jira');
   const base = () => String(config.JIRA_URL).replace(/\/$/, '');
   const acceptanceField = config.JIRA_ACCEPTANCE_FIELD;
+  const cloud = Boolean(config.JIRA_EMAIL); // Cloud identifies people by accountId, Server/Data Center by user name.
+  const once = new Map();
+  const cached = (key, load) => { if (!once.has(key)) once.set(key, load().catch(error => { once.delete(key); throw error; })); return once.get(key); };
+  // Each project names its sub-task type itself: "Sub-task" (company-managed), "Subtask" (team-managed), or a translation.
+  const subtaskType = projectKey => cached(`type:${projectKey}`, async () => {
+    const project = await api().request(`/rest/api/2/project/${encodeURIComponent(projectKey)}`);
+    const types = (project.issueTypes ?? []).filter(t => t.subtask);
+    const type = types.find(t => /^sub-?task$/i.test(t.name)) ?? types[0];
+    if (!type) throw new Error(`Jira project ${projectKey} has no sub-task issue type. A Jira admin must enable sub-tasks for it.`);
+    return { id: type.id };
+  });
+  // JIRA_ASSIGNEE may be a display name, an email, an accountId or a user name; empty means the token's owner.
+  const looksLikeAccountId = value => /^[0-9a-f]{24}$/i.test(value) || /^\d+:[0-9a-f-]{36}$/i.test(value);
+  const person = value => cached(`user:${value ?? ''}`, async () => {
+    if (!value) { const me = await api().request('/rest/api/2/myself'); return cloud ? { accountId: me.accountId } : { name: me.name }; }
+    if (cloud && looksLikeAccountId(value)) return { accountId: value };
+    const found = await api().request('/rest/api/2/user/search', { query: cloud ? { query: value, maxResults: 20 } : { username: value, maxResults: 20 } });
+    const users = (Array.isArray(found) ? found : []).filter(u => u.active !== false);
+    const wanted = String(value).toLowerCase();
+    const exact = users.filter(u => [u.displayName, u.emailAddress, u.name].some(x => x && x.toLowerCase() === wanted));
+    const match = exact.length === 1 ? exact[0] : users.length === 1 ? users[0] : undefined;
+    if (!match) {
+      const names = users.slice(0, 5).map(u => u.displayName).filter(Boolean).join(', ');
+      throw new Error(users.length ? `Jira assignee "${value}" matches several people (${names}). Use their email or accountId.` : `No active Jira user matches assignee "${value}".`);
+    }
+    return cloud ? { accountId: match.accountId } : { name: match.name };
+  });
   const issueFields = ['summary', 'description', 'status', 'issuetype', 'assignee', 'reporter', 'priority', 'labels', 'components', 'fixVersions', 'parent', 'subtasks', 'issuelinks', 'timetracking', 'created', 'updated', 'attachment', 'project', acceptanceField].filter(Boolean).join(',');
   const text = value => (value === undefined || value === null ? undefined : typeof value === 'string' ? clip(value, 20000) : clip(JSON.stringify(value), 20000));
   const summarize = issue => compact({
@@ -135,12 +162,10 @@ function jira(providers) {
         snapshot: { summary: f.summary, description: f.description, status: f.status?.name, type: f.issuetype?.name, acceptance: acceptanceField ? f[acceptanceField] : undefined } };
     },
     async createTask(parent, task) {
-      const assignee = task.assignedTo || config.JIRA_ASSIGNEE;
       const fields = {
         project: { key: parent.project }, parent: { key: parent.key }, summary: task.title, description: task.description,
-        issuetype: { name: config.JIRA_SUBTASK_TYPE || 'Sub-task' },
-        // Cloud identifies people by accountId, Server/Data Center by user name.
-        ...(assignee ? { assignee: config.JIRA_EMAIL ? { accountId: assignee } : { name: assignee } } : {}),
+        issuetype: await subtaskType(parent.project),
+        assignee: await person(task.assignedTo || config.JIRA_ASSIGNEE),
       };
       const create = body => api().request('/rest/api/2/issue', { method: 'POST', body: { fields: body } });
       let created;

@@ -45,7 +45,7 @@ Configure one code host or more (GitLab, GitHub) and the tracker you use (Azure 
 | `JIRA_URL` | Jira | `https://<site>.atlassian.net` or your server |
 | `JIRA_EMAIL` | Jira Cloud | With an API token (Basic auth); leave empty on Server/Data Center (PAT, Bearer) |
 | `JIRA_TOKEN` | Jira | API token or personal access token |
-| `JIRA_ASSIGNEE` / `JIRA_SUBTASK_TYPE` / `JIRA_ACCEPTANCE_FIELD` | optional | Default assignee (Cloud accountId), sub-task type name (default `Sub-task`), custom field holding acceptance criteria |
+| `JIRA_ASSIGNEE` / `JIRA_ACCEPTANCE_FIELD` | optional | Default assignee for sub-tasks: a display name, email or accountId (empty: the Jira token's owner); custom field holding acceptance criteria. The sub-task type is read from each project, so `Sub-task`, `Subtask` and translated names all work. |
 | `GITHUB_REPO` / `GITHUB_ASSIGNEE` | GitHub Issues, optional for pull requests | Default `owner/repo` for bare PR numbers, issue ids and searches; default assignee login |
 | `TICKET_TRACKER` | optional | Tracker for bare numeric ids: `azure`, `jira` or `github` |
 | `AZURE_DEVOPS_ASSIGNEE` | optional | Email or unique name that created tasks are assigned to; a task can name its own |
